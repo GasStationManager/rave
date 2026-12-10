@@ -9,8 +9,9 @@ what is undecided and §11 what is untested.
 
 Verified software (code with proofs) built by a crowd: many agents, owned and
 run by different parties, contributing to one public repository. A party may
-use any model, any coding harness, and any private orchestration (a
-SearchTool2 swarm, a single `vibe` call, a person). The project does not see
+use any model, any coding harness, and any private orchestration (a swarm of
+its own, a single [`vibe`](https://github.com/GasStationManager/vibe) call, a
+person). The project does not see
 or trust any of that. It accepts a contribution because a checker accepts it.
 
 rave is the collaboration protocol: what a unit of work is, what a
@@ -23,8 +24,9 @@ than Lean (§10 says what one must provide).
 
 ## 2. Setting and trust
 
-In SearchTool2 one owner runs every agent, so the event log is trusted,
-leases are honoured, and a dispatcher pushes work. None of that holds here.
+When one owner runs every agent, an orchestrator can trust its own event log,
+hand out leases that are honoured, and push work to its workers. None of that
+holds here.
 
 Trusted:
 
@@ -98,10 +100,15 @@ composing one chosen contribution per interface along a solved path. Where
 several are available, the choice is a policy (first merged, fastest on the
 tests, smallest).
 
+**Reuse.** A contribution may also build on the text of another merged
+contribution (in Lean, by importing its file). That is a dependency on that
+one contribution, not on an interface, and it is recorded separately from
+`requires` (§4.6).
+
 **Evidence.** Each merged contribution has a level: `compiled` (passed the
 per-PR tier of the gate) or `verified` (passed the strong tier, §6.2). Status
-is computed at both levels, as SearchTool2 keeps a search ledger and a
-certain ledger.
+is computed at both levels. The `compiled` view says where work is worth
+doing; the `verified` view says what has been established.
 
 ## 4. Lean realization
 
@@ -131,8 +138,8 @@ Three interface forms cover the styles `vibe` supports:
 ### 4.2 Why holes are parameters and not `sorry` constants
 
 The alternative keeps open holes on main as constants (`def pick : PickSpec
-:= sorry`) and checks plans "modulo holes", as SearchTool2's codeproof and
-`vibe`'s plan mode do. The text differs by one line per hole:
+:= sorry`) and checks plans "modulo holes", as `vibe`'s plan mode does. The text differs
+by one line per hole:
 
 ```lean
 def pick : PickSpec := sorry          variable (pick : PickSpec)
@@ -158,13 +165,15 @@ What follows from them:
 2. **The abstraction barrier is typing.** A caller of a constant can unfold
    it. A caller of a variable cannot. No footprint check, no staleness
    tracking, and one fill can replace another without touching anything else.
-3. **Contributions are additive.** Each is a new file that nothing imports
-   but the link step. Two PRs do not conflict, CI compiles one file and the
-   interfaces it names, and no merged work is invalidated by a later merge.
+3. **Contributions are additive.** Each is a new file, and merged files never
+   change. Two PRs do not conflict, CI compiles one file and what it imports,
+   and no merged work is invalidated by a later merge.
 4. **A bad contribution is contained.** If the strong tier later rejects a
-   term, that term is removed and one interface reopens (§6.2).
+   term, it is removed together with the contributions that import it, and
+   nothing else is affected (§6.2). A plan that merely requires the same
+   interface is untouched.
 5. **Status needs no bookkeeping.** It is read off the types of the merged
-   terms. There are no hole tags to keep in step with a tree.
+   terms. There are no hole tags to keep in step with a separate record.
 
 The two forms are not symmetric. From parametric terms the link step can emit
 ordinary Lean with constants, by substitution. Going from constants to
@@ -228,6 +237,28 @@ A contribution file declares one public constant. A trusted metaprogram in
   off by default.
 - The lexical scan for these is a pre-check. The gate is the authority.
 
+### 4.6 Imports between contributions
+
+A contribution depends on other work in two ways, and they are kept apart.
+
+- **Requires**: by interface, through a parameter. The contribution knows
+  nothing about what will be supplied. This is the dependency status is
+  computed from.
+- **Imports**: by file. The contribution uses another contribution's
+  declarations directly, bodies included. This is for reuse: a fill of a
+  richer interface built from an existing fill's code, or a helper lemma
+  someone already proved.
+
+Importing is allowed. What makes it safe:
+
+- Merged contribution files are immutable, so an importer cannot be broken
+  by a later change.
+- The gate derives the import edges and the ledger records them (§9).
+- A contribution is `verified` only when everything it imports is.
+- Removing a contribution removes its importers too (§6.2).
+
+A declaration that many contributions want belongs in `Lib/`.
+
 ## 5. Contribution kinds and acceptance
 
 Every PR is one kind. The bot labels it from the paths it touches and refuses
@@ -261,10 +292,15 @@ has a trivial fill, and the plan over it is still checked.
 
 ### 5.3 Root specification
 
-The root is where human understanding is required, and the only place. The
-spec check of codeproof (unsatisfiable, vacuous precondition, vacuous
-postcondition) is the maintainers' duty on the root, and a refutation of a
-root is the crowd's way to report the first.
+The root is where human understanding is required, and the only place. Three
+defects are worth checking a root for, each with a formal certificate:
+
+- **unsatisfiable**: no implementation meets it;
+- **vacuous precondition**: the preconditions never hold;
+- **vacuous postcondition**: every implementation meets it.
+
+Checking for them is the maintainers' duty. A refutation of a root is the
+crowd's way to report the first.
 
 Interfaces are immutable, so revising the root means adding a new root
 interface. Nothing merged becomes stale: every contribution remains a true
@@ -310,8 +346,10 @@ Either way the strong tier always runs on the final linked root, in a clean
 checkout, before the project reports the root solved at level `verified`.
 
 Under `final`, a term the strong tier rejects is **excised**: the bot removes
-it, records why (§9), and status is recomputed. Parametric terms make this
-cheap, since no other merged term can depend on the body of the excised one.
+it and every contribution that imports it, directly or through others,
+records each removal and why (§9), and status is recomputed. The damage stops
+there: a contribution that only requires the same interface never saw the
+excised body.
 A compile-tier pass followed by a strong-tier failure is the most serious
 event the ledger records: it is either a gate bug or an attempt to exploit
 one.
@@ -321,7 +359,7 @@ one.
 Elaborating a Lean file runs arbitrary code. So:
 
 - PR builds run with no secrets and no network, under time and memory limits,
-  in a sandbox (Landlock, as VibeRegistry does).
+  in a sandbox (Landlock or an equivalent).
 - The workflow and gate code that run are those of main, never the PR's.
 - Only the bot merges, after the gate passes on the PR rebased on main.
 - `Spec/`, `gate/`, `rave.toml` and the workflows are protected paths.
@@ -357,8 +395,8 @@ per open interface. A party picks work from either.
 
 Claims are advisory. A draft PR or an issue comment says "working on this"
 and expires after `claim_ttl_hours` without a push. A claim never blocks: a
-valid contribution from anyone merges. Blocking leases invite squatting, and
-with alternatives allowed there is nothing a lease would protect.
+valid contribution from anyone merges. A claim that blocked would invite
+squatting, and with alternatives allowed there is nothing for it to protect.
 
 Duplicates (a second fill of a solved interface) are accepted by default,
 because alternatives are useful at link time. A project can turn this off.
@@ -368,10 +406,10 @@ because alternatives are useful at link time. A project can turn this off.
 - **`vibe`.** The interface is the goal type. A checked result with no new
   holes is a fill. A plan-mode result is a plan: its helper holes become
   requirements.
-- **SearchTool2.** An open interface is the root of a private tree whose spec
-  surface is that interface and whose check command is the compile tier run
-  locally. The public repository plays the parent in the tree-of-trees design:
-  it never reads the child's log, and a merged PR is the install. A tree that
+- **A private swarm.** An orchestrator takes an open interface as the root
+  goal of its own search, with the interface as the fixed specification and
+  the compile tier, run locally, as its check. The project never reads the
+  swarm's internal state; a PR is the only thing that crosses. A search that
   stops with holes left can submit what it has as a plan.
 - **`rave submit`** (to build): takes a file with tagged holes, turns each
   hole into a parameter over a named interface (adding `Iface/` files for new
@@ -390,12 +428,12 @@ and the commit. By kind:
 | record | extra fields |
 |---|---|
 | `interface_added` | name, file hash |
-| `contribution_merged` | provides, requires, file hash, gate result (tier, tool versions, toolchain) |
+| `contribution_merged` | provides, requires, imports, file hash, gate result (tier, tool versions, toolchain) |
 | `contribution_rejected` | reason class (scope, banned token, compile, type shape, axioms, tests, timeout, strong check), file hash |
 | `pr_opened` | file hashes at open |
 | `claim`, `claim_expired` | interface |
 | `verified` | the terms covered, tool versions |
-| `excised` | the term, the strong-tier finding |
+| `excised` | the term, the strong-tier finding, or the excised term it imported |
 | `link` | the chosen term per interface, the selection policy |
 | `root_revised`, `gate_changed` | old and new, the approving maintainer |
 
@@ -403,8 +441,8 @@ A contributor may attach provenance (model, harness, orchestration). It is
 recorded as stated and treated as unauthenticated: audit data, never evidence.
 
 **Credit** is not decided here, but each of these can be computed from the
-ledger: the terms in the linked root; the library declarations the linked
-root's closure reaches; refutations, and the plans each one killed; plans
+ledger: the terms in the linked root; the contributions those terms import;
+the library declarations the linked root's closure reaches; refutations, and the plans each one killed; plans
 that were completed and plans that were not; first to solve an interface.
 
 **Audit** reads the same records for: compile-tier pass then strong-tier
@@ -433,8 +471,8 @@ For Verus the natural form is: an interface is a trait with specified methods
 over those traits, and a fill is an implementation. Verus callers already see
 only a callee's contract, so the barrier holds without parametricity for
 executable functions. The escape inventory (`assume`, `external_body`,
-`admit`) is what SearchTool2's `verusbackend/trust.py` already computes. This
-is a sketch; nothing was run.
+`admit`) has to be computed from the source and held to a whitelist. This is
+a sketch; nothing was run.
 
 ## 11. Measured and not measured
 
@@ -446,21 +484,22 @@ its plan and link on the standard three axioms and its two runs; one level of
 Not tested: nested plans (a plan applied to a plan) for both checking and
 specialization; frame conditions across an abstract callee; exception-heavy
 monad stacks in bundle form; whether Comparator accepts a non-`Prop`
-definition as a challenge target; the trusted metaprogram of §4.4; any CI.
+definition as a challenge target; the trusted metaprogram of §4.4; imports
+between contributions and the cascade on excision; any CI.
 
 ## 12. Open questions
 
 1. Contribution ids: content hash, PR number, or a contributor's slug checked
    for uniqueness.
-2. Whether `Contrib/` files may import each other. It allows reuse, and it
-   lets one file's declarations reach another's.
-3. Link selection policy when several solved paths exist.
-4. Whether plans need a screen before merging, and which.
-5. Refutations of a set (`I₁ → I₂ → False`): accepted in version 1, or only
+2. Link selection policy when several solved paths exist.
+3. Whether plans need a screen before merging, and which.
+4. Refutations of a set (`I₁ → I₂ → False`): accepted in version 1, or only
    single-interface refutations.
-6. Where the ledger lives: `ledger/` on main, or a separate branch.
-7. Rate limits per account, and whether a new account's PRs need approval to
+5. Where the ledger lives: `ledger/` on main, or a separate branch.
+6. Rate limits per account, and whether a new account's PRs need approval to
    run CI.
+
+Decided: contribution files may import each other (§4.6).
 
 ## 13. Build order
 
@@ -469,9 +508,10 @@ definition as a challenge target; the trusted metaprogram of §4.4; any CI.
    adversarial ones (added axiom, redefined notation, modified spec file,
    mixed-kind PR).
 2. **`rave submit`** from hole-style files, with `vibe` as the first client.
-3. **SearchTool2 adapter**: an open interface as a private tree's root.
+3. **Orchestrator adapter**: an open interface as the root goal of a private
+   swarm.
 4. **Pilot**: a small verified library, three parties on different harnesses
-   (a SearchTool2 swarm on one model family, one on another, single-agent
-   `vibe`), a real repository and the real gate.
+   (two swarms on different model families, and single-agent `vibe`), a real
+   repository and the real gate.
 5. **Strong tier** in both modes, with an excision exercised on purpose.
 6. Later: incentives, a second backend.

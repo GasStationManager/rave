@@ -13,12 +13,11 @@ The idea in four lines:
 - A **contribution** is a closed, hole-free term: a *fill* of an interface, a
   *plan* (a function from other interfaces to this one), or a *refutation*.
 - The state of the project is computed from the types of the merged terms.
-- A parametric plan depends on nothing but the interfaces it names, so every
-  contribution is checked on its own and none can break another.
+- A plan knows nothing about what will fill the interfaces it requires, so
+  every contribution is checked on its own and none can break another.
 
-Related: [vibe](https://github.com/GasStationManager/vibe) (a Lean tactic
-whose plan mode is the same idea in hole form) and SearchTool2's codeproof
-protocol with component decomposition.
+Related: [vibe](https://github.com/GasStationManager/vibe), a Lean tactic
+whose plan mode is the same idea in hole form.
 
 ## Examples
 
