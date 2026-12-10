@@ -1,0 +1,5 @@
+name = "ravegen"
+[[lean_exe]]
+name = "ravegen"
+root = "RaveGen"
+supportInterpreter = true

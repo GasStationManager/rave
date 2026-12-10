@@ -1,0 +1,19 @@
+List Nat := xs ++ ys
+List Nat := xs.map (· + 1)
+List Nat := xs.filter (· > 1)
+Nat := xs.length
+Nat := xs.foldr (· + ·) 0
+List Nat := xs.reverse
+List (Nat × Nat) := xs.zip ys
+List Nat := xs.take 2 ++ xs.drop 2
+Array Nat := a.map (· + 1) ++ a
+String := s ++ s
+Nat := a.foldl (· + ·) 0
+List Nat := xs.mergeSort
+Option Nat := xs.find? (· > 2)
+List Nat := xs.flatMap (fun x => [x, x])
+List Nat := List.range 5 |>.zipWith (· + ·) xs
+Bool := xs.all (· > 0) && xs.contains 3
+List Nat := xs.eraseDups
+List Nat := List.replicate 3 1
+List Nat := xs.intersperse 0

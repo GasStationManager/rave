@@ -786,9 +786,9 @@ roots (`tests/`, 14 tests, about three minutes):
   third, which needs no import, by nothing yet (§6.6). The third was run on
   a plain Lake project in the gate's order (modules, then program), not
   against the bot.
-- Lean's separate code generator (`leanir`) on that project with the second
-  and third applied: the C it regenerates from the compiled modules carries
-  neither change. Linking a program in that mode failed (§12 item 6).
+- Building a program from compiled modules alone with Lean's separate code
+  generator, on 4.36.0 (`experiments/codegen/run.sh`; results in §12
+  item 6). Not part of the gate.
 
 Not tested: a real hosting service or CI; a sandbox for the gate's own build
 (Comparator brings its own); the strong tier per PR; interface tests; claims;
@@ -818,19 +818,34 @@ Each has a proposed default for version 1.
    are two ways to get it.
    - **Generate the code again from the checked terms**, in a process that
      runs no contributor code and reads nothing a contributor wrote except
-     the terms. Places no limit on what contribution files import or do.
-     Lean 4.35 ships a tool of this shape, `leanir`: code generation as a
-     separate process that reads a compiled module and compiles its
-     definitions from their terms. It is experimental (option
-     `compiler.postponeCompile`, marked internal, off by default, files must
-     use the module system). Measured: with both tampers of §6.6 applied to
-     a build, the C that `leanir` regenerates from the compiled modules
-     carries neither. Not yet working here: linking a program in that mode
-     failed on a symbol name. Still to be closed: `leanir` also reads data
-     that is not a kernel term (which declarations to compile and under what
-     options, pattern-matching information, instances, `csimp` entries), and
-     each item has to be derived again, checked against the terms, or
-     refused.
+     the compiled modules. Places no limit on what contribution files import
+     or do. Explored first.
+
+     Lean ships a tool of this shape, `leanir`: code generation as a separate
+     process that reads a compiled module and compiles its definitions from
+     their terms. Its stated purpose is build speed, not trust: to make code
+     generation a build step of its own, so that it does not hold up files
+     that import the module and can be skipped when not needed. It is
+     experimental (option `compiler.postponeCompile`, described as internal,
+     off by default through 4.37.0-rc2; files must use the module system).
+
+     Measured on 4.36.0 (`experiments/codegen/`): a program is built and
+     linked from the `.olean` files alone, in an empty directory, and
+     computes the right values for honest code using recursion of each kind,
+     `Except`, loops, type classes and `StateM`. In this mode a compiled
+     module carries no compiled code at all, so code forged through the
+     compiler's table is not there to be read. Of five forgeries tried, the
+     three the generator honours are a `csimp` entry, `implemented_by` and a
+     hand-written compiler copy, which the rules of §4.5 and §6.6 are meant
+     to refuse. The stock tool fails on most code that calls the core
+     library (3 of 19 common operations compile); the toolchain's own source
+     for it with two lines changed compiles all 19.
+
+     Still to do: move the gate to 4.36 and the module system (the probe
+     must read a module's three parts, and the extension list must be
+     measured again); go through the extension entries the generator reads
+     and, for each, derive it again, check it against the terms, or refuse
+     it; decide whether to carry the changed generator or wait for upstream.
    - **Build the code from source in a build that cannot be interfered
      with.** A file limited to `Init` and `Std` cannot name Lean's API
      (measured: none of the 1147 modules they import is under `Lean`), so
