@@ -81,11 +81,16 @@ a root is solved.
 **Status** is derived from the merged contributions and stored nowhere:
 
 - `solved(I)`: some contribution provides I and all it requires is solved
-  (least fixpoint; fills are the base case).
+  (least fixpoint; fills are the base case). The computation keeps a
+  **witness** for each solved interface: the contribution that first
+  established it, whose requirements were all established in earlier rounds.
+  Ties within a round go to the lower id.
 - `refuted(I)`: a refutation of I is merged.
 - a plan is **dead** when something it requires is refuted.
-- `open(I)`: I is required by a live plan reachable from a root, and is
-  neither solved nor refuted. The open interfaces are the work list.
+- `open(I)`: I is **needed** and is neither solved nor refuted. A root is
+  needed. If I is open, everything a live plan for I requires is needed. The open interfaces are the work list. A root with no
+  plans yet is on it; the requirements of a plan for an interface already
+  solved are not.
 - **alarm**: `solved(⊥)`. An interface both solved and refuted gives it. It
   means the gate accepted something false. Nothing else in the protocol needs
   a special case for a broken checker: it shows up as a status.
@@ -96,9 +101,16 @@ requires). Alternatives are ordinary: two plans for one interface, or two
 fills, sit side by side.
 
 **Link.** Once a root is solved, a closed artifact for it is assembled by
-composing one chosen contribution per interface along a solved path. Where
-several are available, the choice is a policy (first merged, fastest on the
-tests, smallest).
+composing one chosen contribution per interface. The default choice is the
+witness. Following witnesses always terminates, because each one's
+requirements were established strictly earlier.
+
+Choosing independently per interface does not. Suppose a plan `I → I`
+merges, then a fill of I. I is solved, by the fill. A linker that takes the
+first merged contribution providing I takes the plan, which needs I, and
+never finishes. The witness for I is the fill. A project may use another
+policy (fastest on the tests, smallest), but the core accepts a selection
+only if it is acyclic.
 
 **Reuse.** A contribution may also build on the text of another merged
 contribution (in Lean, by importing its file). That is a dependency on that
@@ -212,12 +224,15 @@ parameter (§8.3).
 ```
 rave.toml                 project config: backend, roots, gate mode, policies
 Spec/                     root interfaces and their vocabulary (maintainers)
-Iface/<Name>.lean         contributed interfaces, one per file, immutable
+Iface/P<n>/<Name>.lean    contributed interfaces, one per file, immutable
 Lib/                      shared definitions and lemmas, additive
-Contrib/<Iface>/P<n>.lean one contribution per file; n is its PR number
-Link/                     generated: the assembled root, and a flat export
+Contrib/P<n>.lean         one contribution per file
+Link/                     bot only: the assembled root, and a flat export
+verified/                 bot only: verification records (§6.2)
 gate/                     the gate's own Lean and scripts (maintainers)
 ```
+
+`n` is the number of the pull request that added the file.
 
 **Ids.** A contribution's id is the number of the pull request that carries
 it, and a PR carries exactly one contribution. The number is assigned by
@@ -227,6 +242,13 @@ the file. The author is recorded in the ledger by account id, not in the file
 name: a GitHub login may contain a hyphen, which is not valid in a Lean
 module name, and logins can be renamed. File hashes appear in the ledger as
 audit data only (§9); nothing's identity or correctness rests on them.
+
+An interface a PR introduces is identified the same way: by that PR's number
+and its name, `Iface.P<n>.<Name>`. Two PRs that both introduce a `Split` do
+not collide, and no one can squat on a good name. Two parties may still
+introduce the same specification under two ids. An adapter joins them: when
+the types agree, `fun x => x` is a plan from one to the other, and anyone can
+contribute it.
 
 A contribution file declares one public constant. A trusted metaprogram in
 `gate/` reads its type and derives `requires` and `provides`: the type must be
@@ -243,9 +265,9 @@ A contribution file declares one public constant. A trusted metaprogram in
   `unsafe`, `partial`, `implemented_by`, `extern`, `opaque`, or global
   attributes, instances and notation. `native_decide` is a project setting,
   off by default.
-- **Namespaces.** Every declaration of `Contrib/<I>/P<n>.lean` is inside the
-  namespace `Contrib.<I>.P<n>`, and every declaration of `Iface/<Name>.lean`
-  inside `Iface.<Name>`. The gate checks this on the compiled file, not the
+- **Namespaces.** Every declaration of `Contrib/P<n>.lean` is inside the
+  namespace `Contrib.P<n>`, and every declaration of `Iface/P<n>/<Name>.lean`
+  inside `Iface.P<n>.<Name>`. The gate checks this on the compiled file, not the
   text. Without it two contributions that each pass can both declare a
   top-level `helper`, and the link step then fails with "environment already
   contains 'helper'" (`examples/lean/clash/`). With it, contributions accepted
@@ -283,11 +305,11 @@ a PR that mixes kinds or changes an existing file outside `Lib/`.
 
 | kind | adds | accepted when |
 |---|---|---|
-| interface | `Iface/<Name>.lean` | compiles, follows the file rules, name unused |
-| fill / plan | `Contrib/<I>/P<n>.lean`, plus any new interfaces it requires | gate passes; type has the shape of §4.4 |
-| refutation | `Contrib/<I>/P<n>.lean` of type `I → False` | gate passes |
+| interface | `Iface/P<n>/<Name>.lean` | compiles, follows the file rules |
+| fill / plan | `Contrib/P<n>.lean`, plus any new interfaces it requires | gate passes; type has the shape of §4.4 |
+| refutation | `Contrib/P<n>.lean` of type `I → False` | gate passes |
 | library | new declarations in `Lib/` | gate passes; every existing file still builds |
-| link | `Link/` | bot only |
+| link, verification record | `Link/`, `verified/` | bot only |
 | root or gate change | `Spec/`, `gate/`, `rave.toml`, workflows | maintainer review |
 
 ### 5.1 Plans
@@ -362,6 +384,24 @@ is generated from the derived manifest.
 Either way the strong tier always runs on the final linked root, in a clean
 checkout, before the project reports the root solved at level `verified`.
 
+**Verification records.** The `verified` view cannot be read off the
+contributions alone: under `final`, the tree just before a successful run
+and the tree just after hold the same contributions. So each successful run
+of the strong tier is recorded in the repository, as a file the bot commits
+under `verified/`. A record names:
+
+- what it covers: the contribution ids, and for a link the root and the
+  contribution chosen for each interface;
+- the commit it was run at;
+- the gate configuration: tools and their versions, the toolchain, the axiom
+  whitelist.
+
+Contribution files are immutable, so a record stays true of every later tree
+that still contains what it covers. A reader reconstructs the `verified`
+view of a tree from that tree alone: a contribution is `verified` when a
+record in the tree covers it, and a root when a link record for it does.
+`verified/` is a protected path; a PR cannot add to it.
+
 Under `final`, a term the strong tier rejects is **excised**: the bot removes
 it and every contribution that imports it, directly or through others,
 records each removal and why (§9), and status is recomputed. The damage stops
@@ -427,6 +467,13 @@ with incentives, later.
 The bot regenerates a status file after every merge and keeps one GitHub issue
 per open interface. A party picks work from either.
 
+A sound plan with a circular or needlessly strong requirement can sit
+unrefuted indefinitely, and its requirements stay on the work list. If such
+plans crowd it, the first remedy is to rank the list (for instance by how
+many open interfaces stand between an entry and a root), which keeps
+competing decompositions possible. Review as a merge condition comes after
+that, if at all.
+
 ### 8.2 Claims
 
 Claims are advisory. A draft PR says "working on this" and expires after
@@ -460,8 +507,8 @@ who claimed what, or what the gate ran. The bot therefore keeps a ledger:
 append-only JSON lines that only it writes.
 
 The ledger is not part of the project repository. Contributors do not need
-it to work: status is computed from main, claims are draft PRs, and a
-rejection's reason is on the PR. It is kept in the bot's own storage, which
+it to work: status is computed from main, verification records are on main
+(§6.2), claims are draft PRs, and a rejection's reason is on the PR. It is kept in the bot's own storage, which
 must outlive CI runs.
 
 So that the ledger can be checked, the bot also posts each gate decision on
@@ -539,10 +586,11 @@ between contributions and the cascade on excision; any CI.
 
 Each has a proposed default for version 1.
 
-1. Link selection when several solved paths exist. Default: first merged; a
-   project may choose fastest on the interface's tests.
+1. Link selection when several solved paths exist. Default: the witnesses
+   (§3); a project may choose fastest on the interface's tests, subject to
+   the acyclicity check.
 2. Whether plans need a screen before merging. Default: none; rely on
-   refutations and the audit trail.
+   refutations and the audit trail, and rank the work list first (§8.1).
 3. Refutations of a set (`I₁ → I₂ → False`). Default: single-interface
    refutations only.
 4. Abuse limits. Default: a first-time account's PR needs a maintainer's
@@ -550,8 +598,9 @@ Each has a proposed default for version 1.
 5. Where the bot's storage for the ledger is (§9).
 
 Decided: contribution files may import each other (§4.6); a contribution's id
-is its PR number (§4.4); the ledger is kept outside the project repository
-(§9); the core is written in Lean and the shell in Python (§13).
+is its PR number, and an interface's is its PR number and name (§4.4); the
+ledger is kept outside the project repository (§9), verification records
+inside it (§6.2); the core is written in Lean and the shell in Python (§13).
 
 ## 13. Implementation
 
@@ -605,8 +654,12 @@ Status and link:
   whitelisted axioms, given that every merged judgment is true;
 - under the same assumption the alarm never fires;
 - adding a contribution never makes a solved interface unsolved;
-- the link step terminates, including when plans form a cycle, and what it
-  produces uses only solved contributions;
+- every solved interface has a witness, and every witness's requirements
+  have witnesses established earlier;
+- the default link follows witnesses, terminates (including when plans form
+  a cycle), and is the term the first statement speaks of;
+- a selection the core accepts under any other policy is acyclic;
+- an unsolved, unrefuted root is on the work list;
 - after an excision, no remaining contribution imports a removed one.
 
 Gate decision:
@@ -618,7 +671,12 @@ Gate decision:
 Independence:
 
 - two PRs each accepted against the same main are both still acceptable after
-  the other merges, in either order (library PRs excepted, §5.4).
+  the other merges, in either order.
+
+This holds because everything a PR adds is named by its own number: its
+paths and its namespaces cannot meet another PR's. It does not cover library
+PRs (§5.4), and a project that refuses duplicate fills (§8.2) gives it up for
+two fills of one interface.
 
 The proofs use the same axiom whitelist the project imposes on contributions,
 and nothing else.
@@ -641,12 +699,26 @@ kernel, the strong-tier tools, GitHub.
    adversarial ones (added axiom, redefined notation, modified spec file,
    mixed-kind PR, a top-level name that clashes, a push between check and
    merge).
-2. **`rave submit`** from hole-style files, with `vibe` as the first client.
-3. **Orchestrator adapter**: an open interface as the root goal of a private
+2. **Strong tier by hand, on an executable root.** Before any bot: split the
+   `PayAllSpec` example into interface, plan and fill files under the layout
+   of §4.4; check the linked definition against the root interface with the
+   strong-tier tools; then rebuild the same link in a clean checkout from the
+   recorded contribution ids alone. This settles whether those tools accept
+   a definition that is not a proposition, which the design depends on.
+3. **`rave submit`** from hole-style files, with `vibe` as the first client.
+4. **Orchestrator adapter**: an open interface as the root goal of a private
    swarm.
-4. **Pilot**: a small verified library, three parties on different harnesses
+5. **Pilot**: a small verified library, three parties on different harnesses
    (two swarms on different model families, and single-agent `vibe`), a real
-   repository and the real gate.
-5. **Strong tier** in both modes, with an excision exercised on purpose.
-6. **Proofs** of the core's statements (§13.3).
-7. Later: incentives, a second backend.
+   repository and the real gate. A verified root alone shows little: one
+   party could have done nearly all of it. So at least one run assigns the
+   roles: A publishes a plan, B reduces one of its requirements through a
+   second plan, C fills a leaf knowing only the published interface. Record
+   where C needed something the interface did not say, which interfaces had
+   to be replaced, and how much earlier work carried over. That measures
+   whether a party can state a useful intermediate contract before it knows
+   how another will meet it.
+6. **Strong tier in the bot**, in both modes, with an excision exercised on
+   purpose.
+7. **Proofs** of the core's statements (§13.3).
+8. Later: incentives, a second backend.
