@@ -409,7 +409,10 @@ root's type.
 The bot checks the link on a build made from nothing, not on its cached
 build of main: every project module the link reaches through imports is
 probed and replayed there, and the link's `term` must have the root as its
-type and depend only on whitelisted axioms. Only then is the file committed.
+type and depend only on whitelisted axioms. Then the strong tier judges it
+(§6.2). A link that passes the first check and fails the second is refused.
+Otherwise the link is committed with its challenge, and with verification
+records if the strong tier ran and accepted it.
 
 ## 6. The gate
 
@@ -441,10 +444,30 @@ Passing gives evidence level `compiled`.
 
 ### 6.2 Strong tier
 
-An independent check that the contribution's constant has exactly the stated
-type and uses only whitelisted axioms, by tools built for untrusted Lean:
-Comparator and SafeVerify, with a kernel replay (lean4checker). The challenge
-is generated from the derived manifest.
+An independent check that a constant has exactly the stated type and uses
+only whitelisted axioms, by Lean's own judge for untrusted code: `lake
+comparator`, which ships with the toolchain (checked on 4.35.0).
+
+The bot writes a challenge file: the constant's name and type with `sorry`
+for a body, importing the specification and nothing contributed. Comparator
+builds challenge and solution inside a sandbox (`bwrap`, no network), exports
+both, and accepts only if the constant and everything its type depends on
+are the same in the two, the solution uses no axiom outside the list, and the
+kernel accepts the export. With `--paranoid` four more checkers bundled with
+Lean must accept it too. The constant is named as a definition target
+(`definition_names`), so it need not be a proposition: a root that is a
+program with its proofs is judged as it stands.
+
+For a link the bot commits `Link/R<k>.lean`, the challenge `Link/C<k>.lean`
+and the configuration `Link/R<k>.comparator.json`. Anyone with a checkout and
+stock Lean can run the judge again:
+
+    lake comparator --config Link/R1.comparator.json --paranoid
+
+Comparator checks terms. It says nothing about compiled code (§6.6), and
+nothing about the file rules of §4.5 other than axioms; the probe is still
+needed for those. No other strong-tier tool is used: a separate kernel replay
+adds nothing to the probe's own and Comparator's.
 
 `gate.strong` in `rave.toml` says when it runs:
 
@@ -454,12 +477,14 @@ is generated from the derived manifest.
 
 Either way the strong tier always runs on the final linked root, in a clean
 checkout, before the project reports the root solved at level `verified`.
+Built so far: the run on a link. `every-pr` is not built.
 
 **Verification records.** The `verified` view cannot be read off the
 contributions alone: under `final`, the tree just before a successful run
 and the tree just after hold the same contributions. So each successful run
 of the strong tier is recorded in the repository, as a file the bot commits
-under `verified/`. A record names:
+under `verified/`: `verified/R<k>.json` for a link, and `verified/P<n>.json`
+for each contribution the link uses. A record names:
 
 - what it covers: the contribution ids, and for a link the root and the
   contribution chosen for each interface;
@@ -560,14 +585,20 @@ extensions alone, and initializers are never listed.
 
 Not covered:
 
-- **Contributions that can reach Lean's own API.** A project that lets
-  contributions import `Lean`, directly or through a library that exports it
-  (Mathlib does), lets code that runs during elaboration edit the
-  environment, including the compiled code stored for a definition. Kernel
-  replay catches a forged theorem. Nothing yet catches altered compiled code.
-  Under the default import roots the API is out of reach: `import
-  Std.Tactic.Do` does not expose `Lean.Elab.Command`. For a project that
-  needs Mathlib and an executable root, this is open (§12).
+- **Contributions that can reach Lean's own API.** A file that imports
+  `Lean`, directly or through a library that exports it (Mathlib does), can
+  run its own code while it is elaborated, and that code can edit the
+  environment: among other things, replace what the compiler stored for a
+  definition. Measured (`examples/lean/TamperCompiled.lean`): eight lines
+  after `def f (n : Nat) := n + 1` make `#eval f 0` print `42`, here and in
+  every file that imports it, while the kernel proves `f 0 = 1`. The module's
+  declarations, axioms and list of extensions are those of an honest file;
+  the probe sees nothing, and Comparator, which checks terms, would not
+  either. Kernel replay does catch a forged theorem made the same way.
+  Under the default import roots the API is out of reach (`import
+  Std.Tactic.Do` does not expose `Lean.Elab.Command`), so the default policy
+  keeps this out by refusing the import. For a project that needs Mathlib
+  and an executable root, it is open (§12).
 - **The compiler** and the overrides inside Lean's own library are trusted.
 - **Builds that differ.** Elaboration can behave differently from one run to
   the next. The gate judges the build it ran, which is why a link is checked
@@ -706,8 +737,8 @@ its plan and link on the standard three axioms and its two runs; one level of
 `@[specialize]`; the name clash between two bare contributions and its
 absence under the namespace rule (`examples/lean/clash/`).
 
-Build-order step 1 (§14), on Lean v4.35.0, a toy project with three roots
-(`tests/`, 12 tests, about two minutes):
+Build-order steps 1 and 2 (§14), on Lean v4.35.0, a toy project with three
+roots (`tests/`, 14 tests, about three minutes):
 
 - The core's checks (§13.3) on 3,000 generated projects and 6,000 generated
   PRs, with no failure, and with a count of how often each property's
@@ -733,13 +764,23 @@ Build-order step 1 (§14), on Lean v4.35.0, a toy project with three roots
 - Main moving between check and merge (checked again, then merged), a push
   after the check (not merged), a PR from an old main.
 
-Not tested: a real hosting service, CI, or a sandbox; the strong tier;
-verification records (the `verified` level is computed but nothing writes a
-record yet); interface tests; claims; nested plans (a plan applied to a plan)
-for specialization; frame conditions across an abstract callee;
-exception-heavy monad stacks in bundle form; whether Comparator accepts a
-non-`Prop` definition as a challenge target; a project with dependencies
-beyond `Std`. The alarm is exercised only on generated data: producing it
+- The strong tier on a root that is a program. `lake comparator` accepts the
+  linked `PayAll` root as a definition target, also under `--paranoid`
+  (Lean's kernel, `lean4lean`, `nanoda`, `con-leche`, `con-ron`), and
+  rejects a root built on `sorry`, on an added axiom, or of another type.
+  After the link, the root and the two contributions it uses are solved at
+  level `verified` and the rest are not; the judge run again on a plain
+  export of main accepts; the link's text is reproduced from the ledger's
+  record of it; an excision removes the records it must.
+- Two ways to make compiled code differ from the checked definition
+  (`examples/lean/UnsafeTwin.lean`, `TamperCompiled.lean`): the first is
+  refused by the gate, the second only by the import policy (§6.6).
+
+Not tested: a real hosting service or CI; a sandbox for the gate's own build
+(Comparator brings its own); the strong tier per PR; interface tests; claims;
+nested plans (a plan applied to a plan) for specialization; frame conditions
+across an abstract callee; exception-heavy monad stacks in bundle form; a
+project with dependencies beyond `Std`. The alarm is exercised only on generated data: producing it
 for real needs an inconsistency.
 
 ## 12. Open questions
@@ -757,9 +798,19 @@ Each has a proposed default for version 1.
    approval before CI runs, and open PRs per account are capped.
 5. Where the bot's storage for the ledger is (§9).
 6. The execution guarantee for a project whose contributions can reach
-   Lean's API (§6.6). Candidates: generate the final program's code again
-   from checked definitions in a build no contributor code runs in; or
-   restrict such projects to roots that are propositions.
+   Lean's API (§6.6). Candidates:
+   - Split code from proof. Code goes in files that may import only `Init`
+     and `Std` (and other code files); proofs about it go in files that may
+     import anything. The program is assembled from code files alone, so no
+     file that could touch the compiler contributes compiled code that runs.
+     An interface becomes a carrier type and a predicate on it, which is also
+     the form Comparator takes natively (definition targets and theorems
+     about them). Cost: code cannot compute with Mathlib's own types.
+   - Generate the final program's code again from checked definitions, in a
+     build no contributor code runs in. Keeps one file per contribution and
+     lets code use any type; it is a sizeable trusted program driving the
+     compiler.
+   - Restrict such projects to roots that are propositions.
 
 Decided: contribution files may import each other (§4.6); a contribution's id
 is its PR number, and an interface's is its PR number and name (§4.4); the
@@ -874,13 +925,12 @@ kernel, the strong-tier tools, GitHub.
    link, excision and the ledger, driven by scripted contributors including
    adversarial ones. It runs against a local bare repository, with the bot
    handing out PR numbers.
-2. **Strong tier by hand, on an executable root.** Before any bot: split the
-   `PayAllSpec` example into interface, plan and fill files under the layout
-   of §4.4; check the linked definition against the root interface with the
-   strong-tier tools; then rebuild the same link in a clean checkout from the
-   recorded contribution ids alone. This settles whether those tools accept
-   a definition that is not a proposition, which the design depends on, and
-   it is where the open case of §6.6 is decided.
+2. **Strong tier, on an executable root.** Done, but for the decision of
+   §12 item 6 (§11). The `PayAll` example is split into interface, plan and
+   fill files under the layout of §4.4; the bot checks the linked root
+   against the root interface with `lake comparator`; the link is reproduced
+   from the recorded contribution ids alone. Comparator accepts a definition
+   that is not a proposition, which the design depended on.
 3. **`rave submit`** from hole-style files, with `vibe` as the first client.
 4. **Orchestrator adapter**: an open interface as the root goal of a private
    swarm.
@@ -895,6 +945,7 @@ kernel, the strong-tier tools, GitHub.
    whether a party can state a useful intermediate contract before it knows
    how another will meet it.
 6. **Strong tier in the bot**, in both modes, with an excision exercised on
-   purpose.
+   purpose. The run on a link is built (step 2); the per-PR mode and an
+   excision triggered by a strong-tier finding are not.
 7. **Proofs** of the core's statements (§13.3).
 8. Later: incentives, a second backend.

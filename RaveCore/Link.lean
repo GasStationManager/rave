@@ -90,4 +90,12 @@ def render (rev : Nat) (root : Iface) (bs : List Binding) : String :=
   String.join imports ++ s!"\nnamespace Link.R{rev}\nnoncomputable section\n\n" ++ String.join lines
     ++ s!"def term : {root} := {lineName bs root}\n\nend\nend Link.R{rev}\n"
 
+/-- The challenge for a link: the root's type with nothing behind it. A
+checker that compares the link against this file establishes that the link's
+`term` has the root's type as the specification states it. It imports the
+specification and nothing contributed. -/
+def renderChallenge (rev : Nat) (root : Iface) (specModules : List String) : String :=
+  String.join (specModules.map fun m => s!"import {m}\n")
+    ++ s!"\nnamespace Link.R{rev}\n\ndef term : {root} := sorry\n\nend Link.R{rev}\n"
+
 end Rave

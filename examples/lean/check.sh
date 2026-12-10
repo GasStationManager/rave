@@ -16,6 +16,8 @@ expect ParametricBarrier.lean error "Not a definitional equality"
 expect ParametricLink.lean    ok    "'linkedA' does not depend on any axioms"
 expect VcgenParametric.lean   ok    "'linked' depends on axioms: [propext, Classical.choice, Quot.sound]"
 expect Specialize.lean        ok    "iter._at_.linked.spec_0"
+expect UnsafeTwin.lean        ok    "42"
+expect TamperCompiled.lean    ok    "42"
 
 link() {  # dir  ok|error  pattern
   out=$( cd "clash/$1" && lean -o P1.olean P1.lean && lean -o P2.olean P2.lean && LEAN_PATH=. lean Link.lean 2>&1 ); rc=$?

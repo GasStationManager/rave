@@ -84,6 +84,9 @@ instance : ToJson Contribution where
 instance : ToJson Witness where
   toJson w := Json.mkObj [("iface", w.iface), ("contrib", w.contrib), ("round", w.round)]
 
+instance : FromJson Binding where
+  fromJson? j := return { iface := ← field j "iface", contrib := ← field j "contrib", args := ← field j "args" }
+
 instance : ToJson Binding where
   toJson b := Json.mkObj [("iface", b.iface), ("contrib", b.contrib), ("args", toJson b.args)]
 
@@ -133,11 +136,25 @@ def handle (j : Json) : Except String Json := do
     let rev : Nat ← fieldD j "revision" 0
     match link cs (← selectionOf j cs) root with
     | none => return Json.mkObj [("ok", false)]
-    | some bs => return Json.mkObj [("ok", true), ("bindings", toJson bs),
-        ("module", s!"Link.R{rev}"), ("path", s!"Link/R{rev}.lean"), ("text", render rev root bs)]
+    | some bs =>
+      let cfg : Config ← fieldD j "config" Defaults.config
+      return Json.mkObj [("ok", true), ("bindings", toJson bs),
+        ("module", s!"Link.R{rev}"), ("path", s!"Link/R{rev}.lean"), ("text", render rev root bs),
+        ("challenge_path", s!"Link/C{rev}.lean"),
+        ("challenge_text", renderChallenge rev root (specModules (← fieldD j "base_files" []))),
+        ("comparator_path", s!"Link/R{rev}.comparator.json"),
+        ("comparator", Json.mkObj [
+          ("challenge_module", s!"Link.C{rev}"), ("solution_module", s!"Link.R{rev}"),
+          ("theorem_names", toJson ([] : List String)),
+          ("definition_names", toJson [s!"Link.R{rev}.term"]),
+          ("permitted_axioms", toJson cfg.axioms)])]
   | "check_link" =>
-    match checkLink (← field j "config") (← field j "root") (← field j "module") (← field j "probes") with
-    | .ok () => return Json.mkObj [("ok", true)]
+    let uses := (← fieldD (α := List Binding) j "bindings" []).map (·.contrib)
+    match judgeLink (← field j "config") (← field j "root") (← fieldD j "revision" 0)
+        (← field j "module") (← field j "probes") (← optField j "strong") uses with
+    | .ok v => return Json.mkObj [("ok", true),
+        ("level", match v.level with | .compiled => "compiled" | .verified => "verified"),
+        ("records", toJson v.records)]
     | .error r => return Json.mkObj [("ok", false), ("code", r.code.toString), ("detail", r.detail)]
   | "excise" =>
     let cs : List Contribution ← field j "contributions"

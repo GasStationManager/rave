@@ -174,7 +174,7 @@ inductive Code where
   -- scope
   | notMergeable | emptyPR | notAdded | fileMode | pathNotAllowed | wrongNumber | alreadyExists | mixedKind
   -- content
-  | buildFailed | buildTampered | probeMissing | kernelReplay | declaration | namespace_ | extension
+  | buildFailed | buildTampered | strongRejected | probeMissing | kernelReplay | declaration | namespace_ | extension
   | axioms | importNotAllowed | ifaceShape | termShape | unknownInterface | requiresBottom
   | setRefutation
   deriving Repr, BEq, DecidableEq
@@ -183,7 +183,8 @@ def Code.toString : Code → String
   | .notMergeable => "not_mergeable" | .emptyPR => "empty_pr" | .notAdded => "not_added" | .fileMode => "file_mode"
   | .pathNotAllowed => "path_not_allowed" | .wrongNumber => "wrong_number"
   | .alreadyExists => "already_exists" | .mixedKind => "mixed_kind"
-  | .buildFailed => "build_failed" | .buildTampered => "build_tampered" | .probeMissing => "probe_missing"
+  | .buildFailed => "build_failed" | .buildTampered => "build_tampered"
+  | .strongRejected => "strong_rejected" | .probeMissing => "probe_missing"
   | .kernelReplay => "kernel_replay" | .declaration => "declaration"
   | .namespace_ => "namespace" | .extension => "extension" | .axioms => "axioms"
   | .importNotAllowed => "import_not_allowed" | .ifaceShape => "iface_shape"
@@ -355,7 +356,7 @@ def manifestsOf (roots : List Iface) (files : List String) (cfg : Config) (probe
 verification records, and every link file (links are derived; link again). -/
 def excisePaths (files : List String) (ids : List Nat) : List String :=
   files.filter fun f =>
-    hasPrefix "Link/" f || ids.any fun id => f == s!"Contrib/P{id}.lean" || f == s!"verified/P{id}.json"
+    hasPrefix "Link/" f || hasPrefix "verified/R" f || ids.any fun id => f == s!"Contrib/P{id}.lean" || f == s!"verified/P{id}.json"
 
 /-! ## The link file -/
 
@@ -378,6 +379,33 @@ def checkLink (cfg : Config) (root : Iface) (module : String) (probes : List Pro
   if c.result.const != some root then throw ⟨.termShape, s!"the link's type is not {root}"⟩
   for a in p.axioms do
     if !cfg.axioms.contains a then throw ⟨.axioms, a⟩
+
+/-- The modules of the specification, from the files on main. -/
+def specModules (files : List String) : List String :=
+  files.filterMap fun f =>
+    if hasPrefix "Spec/" f then
+      (stripDotLean f.toList).map fun cs => String.ofList (cs.map fun c => if c == '/' then '.' else c)
+    else none
+
+structure LinkVerdict where
+  level : Level
+  /-- Verification records to commit: one for the link, one for each
+  contribution it uses. Empty at level `compiled`. -/
+  records : List String
+  deriving Repr
+
+/-- The verdict on a link. `strong` is what the strong tier said about it,
+if it ran. A link that passes the compile-tier check and fails the strong
+tier is refused: that is a gate bug or an exploit of one, never a link. -/
+def judgeLink (cfg : Config) (root : Iface) (rev : Nat) (module : String) (probes : List Probe)
+    (strong : Option Bool) (uses : List Nat) : Except Refusal LinkVerdict := do
+  checkLink cfg root module probes
+  match strong with
+  | none => return { level := .compiled, records := [] }
+  | some false => throw ⟨.strongRejected, module⟩
+  | some true =>
+    return { level := .verified,
+             records := s!"verified/R{rev}.json" :: (addNew [] uses).map fun id => s!"verified/P{id}.json" }
 
 /-- The gate. -/
 def gate (inp : GateInput) : Decision :=

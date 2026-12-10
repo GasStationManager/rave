@@ -189,23 +189,31 @@ class Bot:
 
     def link(self, root: str, level: str = "compiled", selection: list | None = None) -> dict:
         """Assemble `root`, check the result on a build made from nothing,
-        and commit the link file."""
+        have the strong tier judge it, and commit the link with its
+        challenge and, if the strong tier accepted it, its records."""
         c = self.contributions()
         main, files = c["main"], c["files"]
-        revision = 1 + sum(1 for f in files if f.startswith("Link/"))
+        revision = 1 + sum(1 for f in files if f.startswith("Link/R") and f.endswith(".lean"))
         request = {"op": "link", "contributions": c["contributions"], "root": root,
-                   "level": level, "revision": revision}
+                   "level": level, "revision": revision, "base_files": files,
+                   "config": c["config"]}
         if selection is not None:
             request["selection"] = selection
         plan = core(request)
         if not plan["ok"]:
             self.record("link", root=root, base=main, ok=False, reason="no link")
             return {"ok": False, "reason": "no link"}
+        added = {plan["path"]: plan["text"],
+                 plan["challenge_path"]: plan["challenge_text"],
+                 plan["comparator_path"]: json.dumps(plan["comparator"], indent=2) + "\n"}
+        paranoid = bool(c["config"].get("paranoid", True))
+        strong = {"ran": False, "accepted": None, "paranoid": paranoid, "log_tail": ""}
         dir = shell.fresh_dir(self.work)
         try:
             self.hub.export(main, dir)
-            (dir / "Link").mkdir(exist_ok=True)
-            (dir / plan["path"]).write_text(plan["text"])
+            for path, text in added.items():
+                (dir / path).parent.mkdir(parents=True, exist_ok=True)
+                (dir / path).write_text(text)
             ok, log = shell.build(dir, [plan["module"]], self.build_timeout)
             probes, todo = [], [plan["module"]] if ok else []
             while todo:
@@ -214,15 +222,28 @@ class Bot:
                 seen = {p["module"] for p in probes}
                 todo = sorted({i for p in new for i in p.get("imports", [])
                                if i.split(".")[0] in shell.MODULE_DIRS} - seen)
-            check = core({"op": "check_link", "config": c["config"], "root": root,
-                          "module": plan["module"], "probes": probes}) if ok else \
-                {"ok": False, "code": "build_failed", "detail": log[-2000:]}
+            if ok:
+                accepted, out = shell.strong_check(dir, plan["comparator_path"], paranoid)
+                strong.update(ran=accepted is not None, accepted=accepted, log_tail=out[-1500:])
+                check = core({"op": "check_link", "config": c["config"], "root": root,
+                              "revision": revision, "module": plan["module"], "probes": probes,
+                              "bindings": plan["bindings"], "strong": accepted})
+            else:
+                check = {"ok": False, "code": "build_failed", "detail": log[-2000:]}
         finally:
             shell.remove(dir)
         result = {"root": root, "base": main, "revision": revision, "path": plan["path"],
-                  "bindings": plan["bindings"], "level": level, **check}
+                  "bindings": plan["bindings"], "strong": strong, **check}
         if check["ok"]:
-            tree = self.hub.edit_tree(main, {plan["path"]: plan["text"].encode()}, [])
+            record = {"root": root, "revision": revision, "bindings": plan["bindings"],
+                      "commit": main, "toolchain": shell.toolchain(),
+                      "checker": "lake comparator" + (" --paranoid" if paranoid else ""),
+                      "config": plan["comparator_path"]}
+            for path in check["records"]:
+                added[path] = json.dumps(
+                    record if path == f"verified/R{revision}.json" else {"covered_by": f"R{revision}"},
+                    indent=2, sort_keys=True) + "\n"
+            tree = self.hub.edit_tree(main, {p: t.encode() for p, t in added.items()}, [])
             commit = self.hub.commit_tree(tree, [main], f"Link R{revision}: {root}")
             if not self.hub.cas(self.main, commit, main):
                 raise ShellError("main moved while linking; link again")

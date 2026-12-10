@@ -6,9 +6,10 @@ different parties contribute to one public repository, and a contribution is
 accepted because a checker accepts it, not because anyone trusts its author.
 
 **Status: early.** The design is in [DESIGN.md](DESIGN.md). The first step of
-its build order exists: the decision core, the compile-tier gate and a local
-bot, exercised on a toy project by scripted contributors, hostile ones
-included. There is no hosting integration, no CI and no strong tier yet.
+its build order exists: the decision core, the compile-tier gate, a local
+bot, and the strong tier (Lean's `lake comparator`) on linked roots,
+exercised on a toy project by scripted contributors, hostile ones included.
+There is no hosting integration and no CI yet.
 
 The idea in four lines:
 
@@ -36,11 +37,12 @@ whose plan mode is the same idea in hole form.
 ## Running it
 
 Needs Lean v4.35.0 (through `elan`), Python 3.11 or later and git 2.38 or
-later.
+later. The strong tier also needs `bwrap` (the `bubblewrap` package); without
+it links are made at level `compiled` and its tests are skipped.
 
     lake build                                   # rave-core and rave-probe
     python3 -m rave selfcheck                    # the core's checks on generated cases
-    python3 -m unittest discover -s tests        # the toy project, about two minutes
+    python3 -m unittest discover -s tests        # the toy project, about three minutes
     cd examples/lean && ./check.sh               # the design's measured claims
 
 The local bot works on a bare repository that holds a project (see

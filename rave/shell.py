@@ -172,6 +172,21 @@ def probe(dir: Path, modules: list[str], config: dict, timeout: float = 900) -> 
     return probes + [{"module": m, "found": False} for m in modules if m not in seen]
 
 
+def strong_check(dir: Path, config: str, paranoid: bool, timeout: float = 3600) -> tuple[bool | None, str]:
+    """Run Lean's own judge, `lake comparator`, on a challenge and a solution
+    in `dir`. True: accepted. False: rejected. None: it could not run here
+    (it needs the `bwrap` sandbox)."""
+    if shutil.which("bwrap") is None:
+        return None, "bwrap is not installed"
+    cmd = ["lake", "comparator", "--config", config] + (["--paranoid"] if paranoid else [])
+    rc, out = run_bounded(cmd, dir, timeout)
+    return {0: True, 1: False}.get(rc), out
+
+
+def toolchain() -> str:
+    return (HERE / "lean-toolchain").read_text().strip()
+
+
 def compiled(dir: Path) -> dict[str, str]:
     """A digest of every compiled Lean file under `dir`."""
     root = dir / ".lake" / "build" / "lib"

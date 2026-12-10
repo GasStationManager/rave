@@ -1,6 +1,7 @@
 """A project from its first plan to a linked, running root, and after."""
 
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +10,10 @@ from support import ProjectCase, chain_ok, offer
 from sources import (FILL, FOLD, IDENTITY, MAX, NEG, NEG_PLAN, NEG_REFUTED, PLAN, REUSE,
                      WITHDRAW, benign, fill_in, pos)
 from rave import shell
+
+#: `lake comparator` needs the bwrap sandbox. Without it links stay at level
+#: `compiled` and the strong-tier assertions are skipped.
+STRONG = shutil.which("bwrap") is not None
 
 
 class Life(ProjectCase):
@@ -76,7 +81,36 @@ class Life(ProjectCase):
         self.assertTrue(link["ok"], link)
         self.assertEqual([(b["iface"], b["contrib"]) for b in link["bindings"]],
                          [(w, p3), ("Spec.PayAll", p1)])
-        self.assertIn(link["path"], hub.files(self.main()))
+        files = hub.files(self.main())
+        self.assertIn(link["path"], files)
+        self.assertIn("Link/C1.lean", files)
+        self.assertEqual(link["strong"]["ran"], STRONG)
+
+        # The link can be written again from the ledger's record of it alone.
+        entry = [e for e in bot.ledger() if e["event"] == "link"][-1]
+        again = shell.core({"op": "link", "contributions": bot.status()["contributions"],
+                            "root": entry["root"], "revision": entry["revision"],
+                            "selection": [[b["iface"], b["contrib"]] for b in entry["bindings"]]})
+        self.assertEqual(again["text"].encode(), hub.read(self.main(), entry["path"]))
+
+        if STRONG:
+            # Lean's own judge accepted it, under every bundled kernel, so the
+            # root and the two contributions it uses are verified. The loop
+            # plan and the other roots are not.
+            self.assertEqual(link["level"], "verified")
+            self.assertEqual(sorted(f for f in files if f.startswith("verified/")),
+                             sorted(["verified/R1.json", f"verified/P{p1}.json", f"verified/P{p3}.json"]))
+            v = bot.status("verified")
+            self.assertEqual(v["solved_roots"], ["Spec.PayAll"])
+            self.assertEqual(sorted(c["id"] for c in v["contributions"] if c["verified"]), [p1, p3])
+            # Anyone can run the judge again, from main alone and stock Lean.
+            with tempfile.TemporaryDirectory() as tmp:
+                hub.export(self.main(), Path(tmp))
+                rc, out = shell.run_bounded(
+                    ["lake", "comparator", "--config", "Link/R1.comparator.json", "--paranoid"],
+                    Path(tmp), 900)
+                self.assertEqual(rc, 0, out)
+                self.assertIn("Your solution is okay!", out)
 
         # The linked root runs, and does what its specification says.
         with tempfile.TemporaryDirectory() as tmp:
@@ -100,6 +134,9 @@ class Life(ProjectCase):
         self.assertNotIn(f"Contrib/P{p3}.lean", files)
         self.assertNotIn(f"Contrib/P{p6}.lean", files)
         self.assertFalse([f for f in files if f.startswith("Link/")])
+        self.assertFalse([f for f in files if f.startswith("verified/R")])
+        self.assertNotIn(f"verified/P{p3}.json", files)
+        self.assertEqual(bot.status("verified")["solved_roots"], [])
         self.assertIn(f"Contrib/P{p1}.lean", files)
         s = bot.status()
         self.assertEqual(s["solved_roots"], ["Spec.MaxSpec"])
