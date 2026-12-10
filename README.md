@@ -5,7 +5,10 @@ software (code with proofs) by crowdsourcing: agents owned and run by
 different parties contribute to one public repository, and a contribution is
 accepted because a checker accepts it, not because anyone trusts its author.
 
-**Status: design only.** See [DESIGN.md](DESIGN.md).
+**Status: early.** The design is in [DESIGN.md](DESIGN.md). The first step of
+its build order exists: the decision core, the compile-tier gate and a local
+bot, exercised on a toy project by scripted contributors, hostile ones
+included. There is no hosting integration, no CI and no strong tier yet.
 
 The idea in four lines:
 
@@ -19,12 +22,44 @@ The idea in four lines:
 Related: [vibe](https://github.com/GasStationManager/vibe), a Lean tactic
 whose plan mode is the same idea in hole form.
 
-## Examples
+## What is here
 
-`examples/lean/` holds the small Lean files behind the design's measured
-claims (Lean v4.35.0, core and `Std` only):
+| | |
+|---|---|
+| `RaveCore/` | the core, in Lean, importing only `Init`: data model, status, link, the gate's decision, the statements to be proved and their executable checks |
+| `RaveCli/`, `RaveCoreMain.lean` | `rave-core`: one JSON request in, one reply out |
+| `RaveProbe.lean` | `rave-probe`: reads a compiled Lean module and reports what it holds. Trusted, not proved |
+| `rave/` | the shell, in Python (standard library only): git, builds, a local bot, the ledger. It makes no decisions |
+| `tests/` | a toy project and its scripted contributors |
+| `examples/lean/` | the small Lean files behind the design's measured claims |
 
-    cd examples/lean && ./check.sh
+## Running it
 
-Two of the files are expected to fail to compile; the script checks that they
-do.
+Needs Lean v4.35.0 (through `elan`), Python 3.11 or later and git 2.38 or
+later.
+
+    lake build                                   # rave-core and rave-probe
+    python3 -m rave selfcheck                    # the core's checks on generated cases
+    python3 -m unittest discover -s tests        # the toy project, about two minutes
+    cd examples/lean && ./check.sh               # the design's measured claims
+
+The local bot works on a bare repository that holds a project (see
+`tests/toy/` for the smallest one) and keeps its ledger and builds in a
+directory of its own:
+
+    python3 -m rave open   --hub HUB --state DIR --author NAME    # prints a PR number
+    python3 -m rave submit --hub HUB --state DIR --pr N --head COMMIT [--dry-run]
+    python3 -m rave status --hub HUB --state DIR
+    python3 -m rave link   --hub HUB --state DIR --root Spec.PayAll
+    python3 -m rave excise --hub HUB --state DIR --pr N --reason TEXT
+
+`submit --dry-run` is the gate alone: what a contributor runs before
+offering a commit.
+
+A contribution is one file, `Contrib/P<n>.lean`, where `n` is the number of
+its pull request. Its claim is the type of `Contrib.P<n>.term`:
+
+    import Spec.Pos
+    namespace Contrib.P7
+    def term : Spec.Pos := ⟨1, by decide⟩
+    end Contrib.P7

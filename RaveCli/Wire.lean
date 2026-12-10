@@ -1,0 +1,153 @@
+import Lean.Data.Json
+import RaveCore
+
+/-!
+# The JSON boundary of `rave-core`
+
+Outside the core: this file decodes observations and encodes decisions, and
+decides nothing. One request object in, one reply object out.
+-/
+
+namespace Rave.Wire
+open Lean (Json ToJson FromJson toJson)
+
+def field {α} [FromJson α] (j : Json) (k : String) : Except String α :=
+  j.getObjValAs? α k
+
+def fieldD {α} [FromJson α] (j : Json) (k : String) (d : α) : Except String α :=
+  match j.getObjVal? k with
+  | .ok .null | .error _ => pure d
+  | .ok v => FromJson.fromJson? v
+
+def optField {α} [FromJson α] (j : Json) (k : String) : Except String (Option α) :=
+  match j.getObjVal? k with
+  | .ok .null | .error _ => pure none
+  | .ok v => some <$> FromJson.fromJson? v
+
+instance : FromJson Change where
+  fromJson? j := return { path := ← field j "path", status := ← field j "status", mode := ← field j "mode" }
+
+instance : FromJson Atom where
+  fromJson? j := return { const := ← optField j "const" }
+
+instance : FromJson ConstFacts where
+  fromJson? j := return {
+    kind := ← field j "kind", levelParams := ← field j "level_params", isSort := ← field j "is_sort",
+    domains := ← field j "domains", result := ← field j "result", dependent := ← field j "dependent" }
+
+instance : FromJson Decl where
+  fromJson? j := return {
+    name := ← field j "name", kind := ← field j "kind",
+    isUnsafe := ← field j "unsafe", isPrivate := ← field j "private",
+    twinOk := ← fieldD j "twin_ok" false }
+
+/-- The names of the extensions a module adds entries to. -/
+def extensionNames (j : Json) : Except String (List String) := do
+  let xs : List Json ← fieldD j "extensions" []
+  xs.mapM fun x => field x "name"
+
+instance : FromJson Probe where
+  fromJson? j := do
+    let found ← field j "found"
+    if !found then
+      return { module := ← field j "module", found := false, imports := [], replayOk := false,
+               decls := [], extensions := [], axioms := [], self := none, term := none }
+    return {
+      module := ← field j "module", found, imports := ← field j "imports",
+      replayOk := ← field j "replay_ok", decls := ← field j "declarations",
+      extensions := ← extensionNames j, axioms := ← field j "axioms",
+      self := ← optField j "self", term := ← optField j "term" }
+
+instance : FromJson Config where
+  fromJson? j := return {
+    axioms := ← fieldD j "axioms" Defaults.axioms,
+    extensions := (← fieldD j "extensions" Defaults.extensions) ++ (← fieldD j "extra_extensions" []),
+    importRoots := ← fieldD j "import_roots" Defaults.importRoots,
+    setRefutations := ← fieldD j "set_refutations" false }
+
+instance : FromJson GateInput where
+  fromJson? j := return {
+    pr := ← field j "pr", changes := ← field j "changes", baseFiles := ← field j "base_files",
+    roots := ← field j "roots", config := ← field j "config", buildOk := ← optField j "build_ok",
+    mergeable := ← fieldD j "mergeable" true,
+    tampered := ← fieldD j "tampered" [], probes := ← fieldD j "probes" [] }
+
+instance : FromJson Contribution where
+  fromJson? j := return {
+    id := ← field j "id", provides := ← field j "provides", requires := ← field j "requires",
+    imports := ← fieldD j "imports" [], verified := ← fieldD j "verified" false }
+
+instance : ToJson Contribution where
+  toJson c := Json.mkObj [("id", c.id), ("provides", c.provides), ("requires", toJson c.requires),
+    ("imports", toJson c.imports), ("verified", c.verified)]
+
+instance : ToJson Witness where
+  toJson w := Json.mkObj [("iface", w.iface), ("contrib", w.contrib), ("round", w.round)]
+
+instance : ToJson Binding where
+  toJson b := Json.mkObj [("iface", b.iface), ("contrib", b.contrib), ("args", toJson b.args)]
+
+instance : ToJson Refusal where
+  toJson r := Json.mkObj [("code", r.code.toString), ("detail", r.detail)]
+
+instance : ToJson Status where
+  toJson s := Json.mkObj [("witnesses", toJson s.witnesses), ("refuted", toJson s.refuted),
+    ("dead", toJson s.dead), ("open", toJson s.open_), ("alarm", s.alarm),
+    ("solved_roots", toJson s.solvedRoots)]
+
+def decisionJson : Decision → Json
+  | .refuse r => Json.mkObj [("decision", "refuse"), ("code", r.code.toString), ("detail", r.detail)]
+  | .needBuild ms => Json.mkObj [("decision", "need_build"), ("modules", toJson ms)]
+  | .accept a => Json.mkObj [("decision", "accept"), ("kind", a.kind.toString),
+      ("ifaces", toJson a.ifaces), ("manifest", match a.manifest with | some m => toJson m | none => .null)]
+
+def levelOf (j : Json) : Except String Level := do
+  match ← fieldD j "level" "compiled" with
+  | "compiled" => pure .compiled
+  | "verified" => pure .verified
+  | other => throw s!"unknown level {other}"
+
+def selectionOf (j : Json) (cs : List Contribution) : Except String Selection := do
+  match ← optField (α := List (String × Nat)) j "selection" with
+  | some sel => pure sel
+  | none => pure (selectionOfWitnesses (witnesses cs))
+
+def handle (j : Json) : Except String Json := do
+  match ← field (α := String) j "op" with
+  | "gate" => return decisionJson (gate (← FromJson.fromJson? j))
+  | "config" =>
+    -- The policy in force, defaults filled in.
+    let c : Config ← field j "config"
+    return Json.mkObj [("axioms", toJson c.axioms), ("extensions", toJson c.extensions),
+      ("import_roots", toJson c.importRoots), ("set_refutations", c.setRefutations)]
+  | "manifests" =>
+    let (ok, bad) := manifestsOf (← field j "roots") (← field j "base_files") (← field j "config")
+      (← field j "probes")
+    return Json.mkObj [("contributions", toJson ok), ("refused", toJson bad)]
+  | "status" =>
+    let cs := atLevel (← levelOf j) (← field j "contributions")
+    return toJson (status (← field j "roots") cs)
+  | "link" =>
+    let cs := atLevel (← levelOf j) (← field j "contributions")
+    let root : Iface ← field j "root"
+    let rev : Nat ← fieldD j "revision" 0
+    match link cs (← selectionOf j cs) root with
+    | none => return Json.mkObj [("ok", false)]
+    | some bs => return Json.mkObj [("ok", true), ("bindings", toJson bs),
+        ("module", s!"Link.R{rev}"), ("path", s!"Link/R{rev}.lean"), ("text", render rev root bs)]
+  | "check_link" =>
+    match checkLink (← field j "config") (← field j "root") (← field j "module") (← field j "probes") with
+    | .ok () => return Json.mkObj [("ok", true)]
+    | .error r => return Json.mkObj [("ok", false), ("code", r.code.toString), ("detail", r.detail)]
+  | "excise" =>
+    let cs : List Contribution ← field j "contributions"
+    let removed := exciseSet cs (← field j "id")
+    return Json.mkObj [("removed", toJson removed),
+      ("paths", toJson (excisePaths (← fieldD j "base_files" []) removed))]
+  | "selfcheck" =>
+    let r := Fuzz.run (← fieldD j "seed" 1) (← fieldD j "n" 1000)
+    return Json.mkObj [("ok", r.failures.isEmpty), ("failures", toJson r.failures),
+      ("counts", Json.mkObj (r.counts.map fun (n, k) => (n, toJson k)))]
+  | other => throw s!"unknown op {other}"
+
+end Rave.Wire

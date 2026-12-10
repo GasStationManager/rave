@@ -1,0 +1,6 @@
+backend = "lean"
+roots = ["Spec.PayAll", "Spec.MaxSpec", "Spec.Pos"]
+
+[gate]
+strong = "final"
+import_roots = ["Init", "Std"]

@@ -1,0 +1,100 @@
+"""Command line: `python3 -m rave <command>`."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from .bot import Bot
+from .shell import ShellError, core
+
+
+def show_status(s: dict) -> str:
+    by_id = {c["id"]: c for c in s["contributions"]}
+    lines = [f"main {s['main'][:12]}  level {s['level']}"]
+    if s["alarm"]:
+        lines.append("ALARM: False is derivable from the merged contributions")
+    for r in s["roots"]:
+        lines.append(f"root {r}: {'solved' if r in s['solved_roots'] else 'open'}")
+    lines.append("solved:")
+    for w in s["witnesses"]:
+        needs = by_id[w["contrib"]]["requires"]
+        lines.append(f"  {w['iface']}  by P{w['contrib']}" + (f"  from {', '.join(needs)}" if needs else ""))
+    lines.append("open (work list):")
+    lines += [f"  {i}" for i in s["open"]] or ["  (none)"]
+    if s["refuted"]:
+        lines.append("refuted: " + ", ".join(s["refuted"]))
+    if s["dead"]:
+        lines.append("dead plans: " + ", ".join(f"P{d}" for d in s["dead"]))
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="rave")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def bot_cmd(name: str, help: str) -> argparse.ArgumentParser:
+        p = sub.add_parser(name, help=help)
+        p.add_argument("--hub", required=True, help="the shared repository")
+        p.add_argument("--state", required=True, help="the bot's directory (ledger, builds)")
+        p.add_argument("--json", action="store_true")
+        return p
+
+    p = sub.add_parser("selfcheck", help="run the core's checks on generated cases")
+    p.add_argument("-n", type=int, default=2000)
+    p.add_argument("--seed", type=int, default=1)
+    p = bot_cmd("open", "hand out a pull request number")
+    p.add_argument("--author", required=True)
+    p = bot_cmd("submit", "gate a commit as a pull request, and merge it if accepted")
+    p.add_argument("--pr", type=int, required=True)
+    p.add_argument("--head", required=True)
+    p.add_argument("--dry-run", action="store_true", help="gate only")
+    p = bot_cmd("status", "what is solved, open, refuted")
+    p.add_argument("--level", choices=["compiled", "verified"], default="compiled")
+    p = bot_cmd("link", "assemble a root and check the result")
+    p.add_argument("--root", required=True)
+    p.add_argument("--level", choices=["compiled", "verified"], default="compiled")
+    p = bot_cmd("excise", "remove a contribution and what imports it")
+    p.add_argument("--pr", type=int, required=True)
+    p.add_argument("--reason", required=True)
+
+    a = ap.parse_args(argv)
+    try:
+        if a.cmd == "selfcheck":
+            r = core({"op": "selfcheck", "n": a.n, "seed": a.seed})
+            for name, k in sorted(r["counts"].items()):
+                print(f"{k:8d}  {name}")
+            print("failures:", r["failures"] or "none")
+            return 0 if r["ok"] else 1
+        bot = Bot(a.hub, a.state)
+        if a.cmd == "open":
+            out = {"pr": bot.open_pr(a.author)}
+            text = str(out["pr"])
+        elif a.cmd == "submit":
+            out = bot.submit(a.pr, a.head, dry_run=a.dry_run)
+            text = out["decision"] + (f": {out['code']} {out['detail']}" if out["decision"] == "refuse" else "")
+            if out.get("commit"):
+                text += f"\nmerged as {out['commit'][:12]}"
+        elif a.cmd == "status":
+            out = bot.status(a.level)
+            text = show_status(out)
+        elif a.cmd == "link":
+            out = bot.link(a.root, a.level)
+            text = out["text"] if out["ok"] else f"no link: {out.get('code', out.get('reason'))} {out.get('detail', '')}"
+        else:
+            out = bot.excise(a.pr, a.reason)
+            text = "removed: " + ", ".join(f"P{i}" for i in out["removed"])
+        print(json.dumps(out, indent=2) if a.json else text)
+        if a.cmd == "submit":
+            return 0 if out["decision"] == "accept" else 1
+        if a.cmd == "link":
+            return 0 if out["ok"] else 1
+        return 0
+    except ShellError as e:
+        print(f"rave: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

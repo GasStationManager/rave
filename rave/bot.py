@@ -1,0 +1,247 @@
+"""A bot for one repository: it gates pull requests, merges what the core
+accepts, links roots and keeps the ledger.
+
+Here a pull request is a number the bot hands out and a commit somebody
+offers under it; a hosting service supplies both in a real deployment.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import shell
+from .shell import Hub, ShellError, core
+
+MANIFEST = ".rave-compiled.json"
+
+
+class Bot:
+    def __init__(self, hub: Path | str, state: Path | str, main: str = "refs/heads/main",
+                 build_timeout: float = 900):
+        self.hub = Hub(hub)
+        self.state = Path(state)
+        self.main = main
+        self.build_timeout = build_timeout
+        self.cache = self.state / "cache"
+        self.work = self.state / "work"
+        self.ledger_path = self.state / "ledger.jsonl"
+        self.state.mkdir(parents=True, exist_ok=True)
+        #: Called with the PR number after the gate and before the merge.
+        self.before_merge = lambda pr: None
+
+    # ---- ledger ---------------------------------------------------------
+
+    def ledger(self) -> list[dict]:
+        if not self.ledger_path.exists():
+            return []
+        return [json.loads(l) for l in self.ledger_path.read_text().splitlines() if l]
+
+    def record(self, event: str, **fields) -> dict:
+        """Append one entry. Each carries the digest of the line before it."""
+        lines = self.ledger_path.read_bytes().splitlines() if self.ledger_path.exists() else []
+        entry = {"seq": len(lines),
+                 "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                 "event": event,
+                 "prev": hashlib.sha256(lines[-1]).hexdigest() if lines else "",
+                 **fields}
+        with open(self.ledger_path, "ab") as f:
+            f.write(json.dumps(entry, sort_keys=True).encode() + b"\n")
+        return entry
+
+    def open_pr(self, author: str) -> int:
+        number = 1 + sum(1 for e in self.ledger() if e["event"] == "opened")
+        self.record("opened", pr=number, author=author)
+        return number
+
+    def author_of(self, pr: int) -> str | None:
+        for e in self.ledger():
+            if e["event"] == "opened" and e["pr"] == pr:
+                return e["author"]
+        return None
+
+    # ---- builds ---------------------------------------------------------
+
+    def _intact(self, dir: Path) -> bool:
+        m = dir / MANIFEST
+        return m.exists() and json.loads(m.read_text()) == shell.compiled(dir)
+
+    def _keep(self, dir: Path, commit: str) -> Path:
+        (dir / MANIFEST).write_text(json.dumps(shell.compiled(dir)))
+        dest = self.cache / commit
+        self.cache.mkdir(parents=True, exist_ok=True)
+        if dest.exists():
+            shell.remove(dir)
+        else:
+            dir.rename(dest)
+        return dest
+
+    def workspace(self, commit: str) -> Path:
+        """A directory holding `commit`'s tree, built. Sources always come
+        from git; compiled files are reused from an ancestor's build when the
+        tree only grew since, and only if they are as the bot left them."""
+        dest = self.cache / commit
+        if dest.exists():
+            if self._intact(dest):
+                return dest
+            shell.remove(dest)
+        files = self.hub.files(commit)
+        tmp = shell.fresh_dir(self.work)
+        self.hub.export(commit, tmp)
+        for anc in self.hub.out("rev-list", "--first-parent", "-n", "50", commit).split()[1:]:
+            old = self.cache / anc
+            if old.exists() and self._intact(old) and set(self.hub.files(anc)) <= set(files):
+                shutil.copytree(old / ".lake", tmp / ".lake", symlinks=True)
+                break
+        ok, log = shell.build(tmp, shell.modules_in(files), self.build_timeout)
+        if not ok:
+            shell.remove(tmp)
+            raise ShellError(f"main does not build at {commit}:\n{log[-2000:]}")
+        return self._keep(tmp, commit)
+
+    # ---- the gate -------------------------------------------------------
+
+    def observe(self, pr: int, main: str, head: str) -> tuple[dict, str | None]:
+        cfg = self.hub.config(main)
+        tree = self.hub.merge_tree(main, head)
+        request = {
+            "op": "gate", "pr": pr,
+            "base_files": self.hub.files(main),
+            "roots": cfg.get("roots", []),
+            "config": cfg.get("gate", {}),
+            "mergeable": tree is not None,
+            "changes": self.hub.changes(main, tree) if tree else [],
+        }
+        return request, tree
+
+    def submit(self, pr: int, head: str, dry_run: bool = False) -> dict:
+        """Gate `head` as pull request `pr` and, if accepted, merge exactly
+        the tree that was checked."""
+        head = self.hub.rev(head)
+        while True:
+            main = self.hub.rev(self.main)
+            shell.check_toolchain(self.hub, main)
+            request, tree = self.observe(pr, main, head)
+            reply = core(request)
+            cand, build = None, None
+            if reply["decision"] == "need_build":
+                cand = shell.fresh_dir(self.work)
+                shutil.copytree(self.workspace(main), cand, dirs_exist_ok=True, symlinks=True)
+                before = shell.compiled(cand)
+                for ch in request["changes"]:
+                    target = (cand / ch["path"]).resolve()
+                    if cand.resolve() not in target.parents:
+                        raise ShellError(f"path leaves the workspace: {ch['path']}")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(self.hub.git("cat-file", "blob", ch["blob"]).stdout)
+                t0 = time.monotonic()
+                ok, log = shell.build(cand, reply["modules"], self.build_timeout)
+                probes = shell.probe(cand, reply["modules"], request["config"], self.build_timeout) if ok else []
+                build = {"ok": ok, "seconds": round(time.monotonic() - t0, 2),
+                         "log_tail": "" if ok else log[-2000:]}
+                request.update(build_ok=ok, probes=probes,
+                               tampered=shell.changed(before, shell.compiled(cand)))
+                reply = core(request)
+            self.record("gate", pr=pr, author=self.author_of(pr), head=head, base=main,
+                        changes=request["changes"], decision=reply, build=build, dry_run=dry_run)
+            result = {"pr": pr, "head": head, "base": main, **reply, "build": build}
+            if reply["decision"] != "accept" or dry_run:
+                if cand:
+                    shell.remove(cand)
+                return result
+            commit = self.hub.commit_tree(tree, [main, head], f"Merge P{pr}")
+            self.before_merge(pr)
+            if not self.hub.cas(self.main, commit, main):
+                # Main moved since the check. Nothing was merged; check again.
+                self.record("raced", pr=pr, base=main)
+                shell.remove(cand)
+                continue
+            self._keep(cand, commit)
+            self.record("merged", pr=pr, commit=commit, base=main, head=head)
+            return {**result, "commit": commit}
+
+    # ---- reading main back ---------------------------------------------
+
+    def contributions(self, main: str | None = None) -> dict:
+        """The manifests of the contributions on main, from main alone."""
+        main = main or self.hub.rev(self.main)
+        cfg = self.hub.config(main)
+        files = self.hub.files(main)
+        mods = [m for m in shell.modules_in(files) if m.startswith("Contrib.")]
+        probes = shell.probe(self.workspace(main), mods, cfg.get("gate", {}), self.build_timeout)
+        reply = core({"op": "manifests", "roots": cfg.get("roots", []), "base_files": files,
+                      "config": cfg.get("gate", {}), "probes": probes})
+        return {"main": main, "roots": cfg.get("roots", []), "files": files,
+                "config": cfg.get("gate", {}), **reply}
+
+    def status(self, level: str = "compiled") -> dict:
+        c = self.contributions()
+        reply = core({"op": "status", "roots": c["roots"], "contributions": c["contributions"],
+                      "level": level})
+        return {"main": c["main"], "level": level, "roots": c["roots"],
+                "contributions": c["contributions"], "unreadable": c["refused"], **reply}
+
+    # ---- link -----------------------------------------------------------
+
+    def link(self, root: str, level: str = "compiled", selection: list | None = None) -> dict:
+        """Assemble `root`, check the result on a build made from nothing,
+        and commit the link file."""
+        c = self.contributions()
+        main, files = c["main"], c["files"]
+        revision = 1 + sum(1 for f in files if f.startswith("Link/"))
+        request = {"op": "link", "contributions": c["contributions"], "root": root,
+                   "level": level, "revision": revision}
+        if selection is not None:
+            request["selection"] = selection
+        plan = core(request)
+        if not plan["ok"]:
+            self.record("link", root=root, base=main, ok=False, reason="no link")
+            return {"ok": False, "reason": "no link"}
+        dir = shell.fresh_dir(self.work)
+        try:
+            self.hub.export(main, dir)
+            (dir / "Link").mkdir(exist_ok=True)
+            (dir / plan["path"]).write_text(plan["text"])
+            ok, log = shell.build(dir, [plan["module"]], self.build_timeout)
+            probes, todo = [], [plan["module"]] if ok else []
+            while todo:
+                new = shell.probe(dir, todo, c["config"], self.build_timeout)
+                probes += new
+                seen = {p["module"] for p in probes}
+                todo = sorted({i for p in new for i in p.get("imports", [])
+                               if i.split(".")[0] in shell.MODULE_DIRS} - seen)
+            check = core({"op": "check_link", "config": c["config"], "root": root,
+                          "module": plan["module"], "probes": probes}) if ok else \
+                {"ok": False, "code": "build_failed", "detail": log[-2000:]}
+        finally:
+            shell.remove(dir)
+        result = {"root": root, "base": main, "revision": revision, "path": plan["path"],
+                  "bindings": plan["bindings"], "level": level, **check}
+        if check["ok"]:
+            tree = self.hub.edit_tree(main, {plan["path"]: plan["text"].encode()}, [])
+            commit = self.hub.commit_tree(tree, [main], f"Link R{revision}: {root}")
+            if not self.hub.cas(self.main, commit, main):
+                raise ShellError("main moved while linking; link again")
+            result["commit"] = commit
+        self.record("link", **result)
+        return {**result, "text": plan["text"]}
+
+    # ---- excision -------------------------------------------------------
+
+    def excise(self, pr: int, reason: str) -> dict:
+        """Remove a contribution and everything that imports it."""
+        c = self.contributions()
+        main = c["main"]
+        reply = core({"op": "excise", "contributions": c["contributions"], "id": pr,
+                      "base_files": c["files"]})
+        tree = self.hub.edit_tree(main, {}, reply["paths"])
+        commit = self.hub.commit_tree(tree, [main], f"Excise P{pr}: {reason}")
+        if not self.hub.cas(self.main, commit, main):
+            raise ShellError("main moved while excising; try again")
+        self.record("excised", pr=pr, removed=reply["removed"], paths=reply["paths"],
+                    reason=reason, base=main, commit=commit)
+        return {**reply, "commit": commit}

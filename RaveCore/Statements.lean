@@ -1,0 +1,124 @@
+import RaveCore.Status
+import RaveCore.Link
+import RaveCore.Gate
+
+/-!
+# What is to be proved
+
+Each statement is a claim the design document makes in prose, written as a
+proposition about the definitions. None is proved yet. Each has an executable
+counterpart in `RaveCore.Checks`, run over generated inputs.
+
+The statements about status speak of a `World`: which interfaces can in fact
+be met. The gate's promise is that every merged contribution is a true
+judgment in the world. The statements say what follows.
+-/
+
+namespace Rave.Statements
+
+/-- Which interfaces can in fact be met. -/
+abbrev World := Iface → Prop
+
+/-- The contribution is a true judgment: if everything it requires can be
+met, so can what it provides. -/
+def TrueIn (w : World) (c : Contribution) : Prop :=
+  (∀ r, r ∈ c.requires → w r) → w c.provides
+
+/-- If every merged judgment is true, every solved interface can be met. -/
+def solved_sound_stmt : Prop :=
+  ∀ (w : World) (cs : List Contribution), (∀ c, c ∈ cs → TrueIn w c) →
+    ∀ i, solved cs i = true → w i
+
+/-- If every merged judgment is true and `⊥` cannot be met, there is no
+alarm. So an alarm means some merged judgment is false. -/
+def no_false_alarm_stmt : Prop :=
+  ∀ (w : World) (cs : List Contribution), (∀ c, c ∈ cs → TrueIn w c) → ¬ w bottom →
+    (status [] cs).alarm = false
+
+/-- Every witness names a merged contribution that provides the interface and
+whose requirements were established in strictly earlier rounds. -/
+def witness_grounded_stmt : Prop :=
+  ∀ (cs : List Contribution) (x : Witness), x ∈ witnesses cs →
+    ∃ c, c ∈ cs ∧ c.id = x.contrib ∧ c.provides = x.iface ∧
+      ∀ r, r ∈ c.requires → ∃ y, y ∈ witnesses cs ∧ y.iface = r ∧ y.round < x.round
+
+/-- The computation stops at a fixpoint: nothing merged could establish
+anything further. -/
+def witnesses_closed_stmt : Prop :=
+  ∀ (cs : List Contribution) (c : Contribution), c ∈ cs → ready (witnesses cs) c = false
+
+/-- Merging never makes a solved interface unsolved. -/
+def merge_monotone_stmt : Prop :=
+  ∀ (cs : List Contribution) (c : Contribution) (i : Iface),
+    solved cs i = true → solved (cs ++ [c]) i = true
+
+/-- A link is well formed: its last binding is the root's, and each binding
+names a merged contribution providing its interface, applied to interfaces
+bound earlier. -/
+def WellFormedLink (cs : List Contribution) (root : Iface) (bs : List Binding) : Prop :=
+  (∃ b, bs.getLast? = some b ∧ b.iface = root) ∧
+  ∀ (k : Nat) (b : Binding), bs[k]? = some b →
+    (∃ c, c ∈ cs ∧ c.id = b.contrib ∧ c.provides = b.iface ∧ c.requires = b.args) ∧
+    ∀ a, a ∈ b.args → ∃ j b', j < k ∧ bs[j]? = some b' ∧ b'.iface = a
+
+/-- The default link exists for every solved interface. With plans that form
+a cycle, too: it follows witnesses. -/
+def default_link_exists_stmt : Prop :=
+  ∀ (cs : List Contribution) (i : Iface), solved cs i = true → (defaultLink cs i).isSome = true
+
+/-- Whatever selection is used, a link the core returns is well formed. In
+particular a cyclic selection yields none. -/
+def link_well_formed_stmt : Prop :=
+  ∀ (cs : List Contribution) (sel : Selection) (root : Iface) (bs : List Binding),
+    link cs sel root = some bs → WellFormedLink cs root bs
+
+/-- A root that is neither solved nor refuted is on the work list. -/
+def root_on_work_list_stmt : Prop :=
+  ∀ (roots : List Iface) (cs : List Contribution) (r : Iface), r ∈ roots →
+    solved cs r = false → refuted cs r = false → r ∈ (status roots cs).open_
+
+/-- Nothing on the work list is solved or refuted. -/
+def work_list_open_stmt : Prop :=
+  ∀ (roots : List Iface) (cs : List Contribution) (i : Iface), i ∈ (status roots cs).open_ →
+    solved cs i = false ∧ refuted cs i = false
+
+/-- After an excision no remaining contribution imports a removed one. -/
+def excise_closed_stmt : Prop :=
+  ∀ (cs : List Contribution) (id : Nat) (c : Contribution), c ∈ excise cs id →
+    ∀ k, k ∈ c.imports → k ∉ exciseSet cs id
+
+/-- An accepted PR only adds regular files, at paths that carry its own
+number and did not exist. -/
+def accept_additive_stmt : Prop :=
+  ∀ (inp : GateInput) (a : Accepted), gate inp = .accept a →
+    ∀ ch, ch ∈ inp.changes →
+      ch.status = "A" ∧ ch.mode = "100644" ∧ ch.path ∉ inp.baseFiles ∧
+      ∃ t, parseTarget ch.path = some t ∧ t.number = inp.pr
+
+/-- Every interface an accepted contribution names exists: it is a root, in
+the base tree, or introduced by the same PR. Only `provides` may be `⊥`. -/
+def accept_known_stmt : Prop :=
+  ∀ (inp : GateInput) (a : Accepted) (m : Contribution), gate inp = .accept a →
+    a.manifest = some m →
+    m.id = inp.pr ∧
+    (∀ r, r ∈ m.requires → r ∈ inp.roots ∨ r ∈ ifacesOf inp.baseFiles ∨ r ∈ a.ifaces) ∧
+    (m.provides = bottom ∨ m.provides ∈ inp.roots ∨ m.provides ∈ ifacesOf inp.baseFiles ∨
+      m.provides ∈ a.ifaces)
+
+/-- Every public declaration of an accepted module is in the module's own
+namespace. -/
+def accept_namespace_stmt : Prop :=
+  ∀ (inp : GateInput) (a : Accepted), gate inp = .accept a →
+    ∀ ch t p, ch ∈ inp.changes → parseTarget ch.path = some t →
+      p ∈ inp.probes → p.module = t.module →
+      ∀ d, d ∈ p.decls → d.isPrivate = false → inNamespace t.module d.name = true
+
+/-- Two PRs accepted against the same base: each is accepted, with the same
+result, against the base extended by the other. -/
+def independence_stmt : Prop :=
+  ∀ (a b : GateInput) (ra rb : Accepted),
+    a.pr ≠ b.pr → a.baseFiles = b.baseFiles → a.roots = b.roots → a.config = b.config →
+    gate a = .accept ra → gate b = .accept rb →
+    gate { b with baseFiles := b.baseFiles ++ a.changes.map (·.path) } = .accept rb
+
+end Rave.Statements

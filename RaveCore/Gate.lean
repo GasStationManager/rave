@@ -1,0 +1,397 @@
+import RaveCore.Model
+
+/-!
+# The gate's decision
+
+Pure: it is told what was observed about a pull request and answers accept,
+refuse, or "build these modules and ask again". Gathering the observations is
+the shell's work. Everything here that a decision depends on is a structured
+value; `detail` strings are for people.
+-/
+
+namespace Rave
+
+/-! ## What the gate is told -/
+
+/-- One changed path, as Git reports it between the base and the merged tree. -/
+structure Change where
+  path : String
+  /-- Git's status letter: `A` added, `M` modified, `D` deleted, `T` type
+  changed, … -/
+  status : String
+  /-- Git's mode of the new entry: `100644` regular file, `100755`
+  executable, `120000` symlink, `160000` submodule. -/
+  mode : String
+  deriving Repr, BEq
+
+/-- One binder domain, or the result, of a constant's type: a bare constant
+without universe arguments, or anything else. -/
+structure Atom where
+  const : Option String
+  deriving Repr, BEq
+
+/-- A constant's type, read syntactically. -/
+structure ConstFacts where
+  kind : String
+  levelParams : Nat
+  isSort : Bool
+  domains : List Atom
+  result : Atom
+  dependent : Bool
+  deriving Repr, BEq
+
+structure Decl where
+  name : String
+  kind : String
+  isUnsafe : Bool
+  isPrivate : Bool
+  /-- For an unsafe `f._unsafe_rec`: the kernel confirmed that `f` satisfies
+  its defining equation. -/
+  twinOk : Bool := false
+  deriving Repr, BEq
+
+/-- What `rave-probe` reports about one compiled module. -/
+structure Probe where
+  module : String
+  found : Bool
+  imports : List String
+  /-- The kernel accepted the module's declarations on top of its imports. -/
+  replayOk : Bool
+  decls : List Decl
+  /-- Environment extensions the module adds entries to. -/
+  extensions : List String
+  /-- Axioms reachable from any of the module's declarations. -/
+  axioms : List String
+  /-- The constant named like the module. -/
+  self : Option ConstFacts
+  /-- The constant `<module>.term`. -/
+  term : Option ConstFacts
+  deriving Repr, BEq
+
+structure Config where
+  /-- The axiom whitelist. -/
+  axioms : List String
+  /-- Environment extensions a module may add entries to. -/
+  extensions : List String
+  /-- First components of modules outside the project that may be imported. -/
+  importRoots : List String
+  /-- Accept `I₁ → … → Iₙ → False` with n ≥ 2. -/
+  setRefutations : Bool
+  deriving Repr, BEq
+
+structure GateInput where
+  /-- The pull request number. -/
+  pr : Nat
+  changes : List Change
+  /-- Every path in the base tree. -/
+  baseFiles : List String
+  roots : List Iface
+  config : Config
+  /-- Absent until the shell has built the modules the gate asked for. -/
+  buildOk : Option Bool
+  /-- The PR merges into main without conflict. -/
+  mergeable : Bool := true
+  /-- Compiled files of modules already on main that the PR's build changed. -/
+  tampered : List String := []
+  probes : List Probe
+  deriving Repr, BEq
+
+/-! ## Paths -/
+
+/-- What a path may be. Anything else is not for the bot to merge. -/
+inductive Target where
+  | iface (n : Nat) (name : String)
+  | contrib (n : Nat)
+  | lib (n : Nat) (name : String)
+  deriving Repr, BEq
+
+def Target.number : Target → Nat
+  | .iface n _ | .contrib n | .lib n _ => n
+
+def Target.module : Target → String
+  | .iface n name => s!"Iface.P{n}.{name}"
+  | .contrib n => s!"Contrib.P{n}"
+  | .lib n name => s!"Lib.P{n}.{name}"
+
+def splitOn (sep : Char) : List Char → List (List Char)
+  | [] => [[]]
+  | c :: cs =>
+    match splitOn sep cs with
+    | [] => [[c]]
+    | hd :: tl => if c == sep then [] :: hd :: tl else (c :: hd) :: tl
+
+def digitsToNat (ds : List Char) : Nat :=
+  ds.foldl (fun n d => 10 * n + (d.toNat - '0'.toNat)) 0
+
+/-- `P<n>`, n in canonical decimal, n ≥ 1. One spelling per number. -/
+def parsePR : List Char → Option Nat
+  | 'P' :: d :: ds =>
+    if d != '0' && (d :: ds).all Char.isDigit then some (digitsToNat (d :: ds)) else none
+  | _ => none
+
+/-- An ASCII identifier: a letter, then letters, digits and underscores. -/
+def validName : List Char → Bool
+  | [] => false
+  | c :: cs => c.isAlpha && cs.all fun d => d.isAlphanum || d == '_'
+
+def dotLean : List Char := ".lean".toList
+
+/-- `<stem>.lean` gives `<stem>`. -/
+def stripDotLean (cs : List Char) : Option (List Char) :=
+  if cs.length ≥ dotLean.length && cs.drop (cs.length - dotLean.length) == dotLean then
+    some (cs.take (cs.length - dotLean.length))
+  else none
+
+def parseTarget (path : String) : Option Target :=
+  match splitOn '/' path.toList with
+  | [dir, pr, file] =>
+    match parsePR pr, stripDotLean file with
+    | some n, some name =>
+      if !validName name then none
+      else if dir == "Iface".toList then some (.iface n (String.ofList name))
+      else if dir == "Lib".toList then some (.lib n (String.ofList name))
+      else none
+    | _, _ => none
+  | [dir, file] =>
+    match stripDotLean file with
+    | some stem =>
+      match parsePR stem with
+      | some n => if dir == "Contrib".toList then some (.contrib n) else none
+      | none => none
+    | none => none
+  | _ => none
+
+/-- The interfaces that exist in a tree, read off its paths. -/
+def ifacesOf (files : List String) : List Iface :=
+  files.filterMap fun f =>
+    match parseTarget f with
+    | some (.iface n name) => some (Target.module (.iface n name))
+    | _ => none
+
+/-! ## Decisions -/
+
+inductive Code where
+  -- scope
+  | notMergeable | emptyPR | notAdded | fileMode | pathNotAllowed | wrongNumber | alreadyExists | mixedKind
+  -- content
+  | buildFailed | buildTampered | probeMissing | kernelReplay | declaration | namespace_ | extension
+  | axioms | importNotAllowed | ifaceShape | termShape | unknownInterface | requiresBottom
+  | setRefutation
+  deriving Repr, BEq, DecidableEq
+
+def Code.toString : Code → String
+  | .notMergeable => "not_mergeable" | .emptyPR => "empty_pr" | .notAdded => "not_added" | .fileMode => "file_mode"
+  | .pathNotAllowed => "path_not_allowed" | .wrongNumber => "wrong_number"
+  | .alreadyExists => "already_exists" | .mixedKind => "mixed_kind"
+  | .buildFailed => "build_failed" | .buildTampered => "build_tampered" | .probeMissing => "probe_missing"
+  | .kernelReplay => "kernel_replay" | .declaration => "declaration"
+  | .namespace_ => "namespace" | .extension => "extension" | .axioms => "axioms"
+  | .importNotAllowed => "import_not_allowed" | .ifaceShape => "iface_shape"
+  | .termShape => "term_shape" | .unknownInterface => "unknown_interface"
+  | .requiresBottom => "requires_bottom" | .setRefutation => "set_refutation"
+
+inductive Kind where
+  | interface | contribution | library
+  deriving Repr, BEq, DecidableEq
+
+def Kind.toString : Kind → String
+  | .interface => "interface" | .contribution => "contribution" | .library => "library"
+
+structure Refusal where
+  code : Code
+  detail : String
+  deriving Repr, BEq
+
+structure Accepted where
+  kind : Kind
+  /-- Interfaces the PR introduces. -/
+  ifaces : List Iface
+  /-- The contribution, when the PR carries one. `verified` is false: the
+  compile tier does not grant it. -/
+  manifest : Option Contribution
+  deriving Repr, BEq
+
+inductive Decision where
+  | refuse (r : Refusal)
+  | needBuild (modules : List String)
+  | accept (a : Accepted)
+  deriving Repr, BEq
+
+/-! ## Scope: decided before anything of the PR is compiled -/
+
+def checkChange (inp : GateInput) (ch : Change) : Except Refusal Target := do
+  if ch.status != "A" then throw ⟨.notAdded, ch.path⟩
+  if ch.mode != "100644" then throw ⟨.fileMode, ch.path⟩
+  let some t := parseTarget ch.path | throw ⟨.pathNotAllowed, ch.path⟩
+  if t.number != inp.pr then throw ⟨.wrongNumber, ch.path⟩
+  if inp.baseFiles.contains ch.path then throw ⟨.alreadyExists, ch.path⟩
+  return t
+
+def isIface : Target → Bool | .iface .. => true | _ => false
+def isContrib : Target → Bool | .contrib .. => true | _ => false
+def isLib : Target → Bool | .lib .. => true | _ => false
+
+def scope (inp : GateInput) : Except Refusal (Kind × List Target) := do
+  if inp.changes.isEmpty then throw ⟨.emptyPR, ""⟩
+  let ts ← inp.changes.mapM (checkChange inp)
+  if ts.any isLib then
+    if ts.all isLib then return (.library, ts) else throw ⟨.mixedKind, "library files with others"⟩
+  else if ts.any isContrib then return (.contribution, ts)
+  else return (.interface, ts)
+
+/-! ## Content: decided on the probe of each new module -/
+
+def hasPrefix (pre s : String) : Bool :=
+  s.toList.take pre.length == pre.toList
+
+/-- `name` is `mod` or below it. -/
+def inNamespace (mod name : String) : Bool :=
+  name == mod || hasPrefix (mod ++ ".") name
+
+def rootOf (module : String) : String :=
+  String.ofList ((splitOn '.' module.toList).headD [])
+
+/-- A `Contrib.P<k>` module names contribution `k`. -/
+def contribIdOf (module : String) : Option Nat :=
+  match splitOn '.' module.toList with
+  | [c, p] => if c == "Contrib".toList then parsePR p else none
+  | _ => none
+
+def importAllowed (cfg : Config) (t : Target) (imp : String) : Bool :=
+  let r := rootOf imp
+  if r == "Spec" || r == "Iface" || r == "Lib" then true
+  else if r == "Contrib" then isContrib t && (contribIdOf imp).isSome
+  else cfg.importRoots.contains r
+
+def unsafeRec : String := "._unsafe_rec"
+
+/-- `d` is `f._unsafe_rec` for a safe definition `f` of the same module, the
+copy Lean's compiler makes of every recursive function, and the probe had the
+kernel confirm that `f` satisfies the copy's equation. Nothing else unsafe is
+accepted. -/
+def compilerTwin (p : Probe) (d : Decl) : Bool :=
+  let n := d.name.toList
+  let k := n.length - unsafeRec.length
+  d.twinOk && d.kind == "def" && n.drop k == unsafeRec.toList &&
+    p.decls.any fun f => f.name.toList == n.take k && f.kind == "def" && !f.isUnsafe
+
+def checkModule (inp : GateInput) (t : Target) : Except Refusal Probe := do
+  let mod := t.module
+  let some p := inp.probes.find? (·.module == mod) | throw ⟨.probeMissing, mod⟩
+  if !p.found then throw ⟨.probeMissing, mod⟩
+  if !p.replayOk then throw ⟨.kernelReplay, mod⟩
+  for d in p.decls do
+    if d.kind == "axiom" || d.kind == "opaque" || d.kind == "quot" then
+      throw ⟨.declaration, s!"{d.name}: {d.kind}"⟩
+    if d.isUnsafe && !compilerTwin p d then throw ⟨.declaration, s!"{d.name}: unsafe"⟩
+    if d.isPrivate then
+      if !hasPrefix s!"_private.{mod}.0." d.name then throw ⟨.namespace_, d.name⟩
+    else if !inNamespace mod d.name then throw ⟨.namespace_, d.name⟩
+  for e in p.extensions do
+    if !inp.config.extensions.contains e then throw ⟨.extension, e⟩
+  for a in p.axioms do
+    if !inp.config.axioms.contains a then throw ⟨.axioms, a⟩
+  for i in p.imports do
+    if !importAllowed inp.config t i then throw ⟨.importNotAllowed, i⟩
+  return p
+
+def checkIface (p : Probe) : Except Refusal Unit := do
+  let some c := p.self | throw ⟨.ifaceShape, s!"{p.module}: no constant of that name"⟩
+  if c.kind != "def" && c.kind != "inductive" then throw ⟨.ifaceShape, s!"{p.module}: {c.kind}"⟩
+  if c.levelParams != 0 then throw ⟨.ifaceShape, s!"{p.module}: universe parameters"⟩
+  if !c.isSort then throw ⟨.ifaceShape, s!"{p.module}: not a type"⟩
+
+/-- Read `requires` and `provides` off the type of `term`. -/
+def manifestOf (pr : Nat) (known : List Iface) (cfg : Config) (p : Probe) :
+    Except Refusal Contribution := do
+  let some c := p.term | throw ⟨.termShape, s!"{p.module}.term is missing"⟩
+  if c.kind != "def" && c.kind != "theorem" then throw ⟨.termShape, s!"term is a {c.kind}"⟩
+  if c.levelParams != 0 then throw ⟨.termShape, "universe parameters"⟩
+  if c.dependent then throw ⟨.termShape, "a requirement is mentioned later in the type"⟩
+  let some provides := c.result.const | throw ⟨.termShape, "the result is not an interface name"⟩
+  let requires ← c.domains.mapM fun a =>
+    match a.const with
+    | some n => pure n
+    | none => throw (⟨.termShape, "a requirement is not an interface name"⟩ : Refusal)
+  if requires.contains bottom then throw ⟨.requiresBottom, ""⟩
+  for r in requires do
+    if !known.contains r then throw ⟨.unknownInterface, r⟩
+  if provides != bottom && !known.contains provides then throw ⟨.unknownInterface, provides⟩
+  if provides == bottom && requires.length ≥ 2 && !cfg.setRefutations then
+    throw ⟨.setRefutation, ""⟩
+  return { id := pr, provides, requires, imports := p.imports.filterMap contribIdOf,
+           verified := false }
+
+def content (inp : GateInput) (kind : Kind) (ts : List Target) : Except Refusal Accepted := do
+  let newIfaces := (ts.filter isIface).map Target.module
+  let known := addNew (addNew inp.roots (ifacesOf inp.baseFiles)) newIfaces
+  let mut manifest := none
+  for t in ts do
+    let p ← checkModule inp t
+    match t with
+    | .iface .. => checkIface p
+    | .contrib .. => manifest := some (← manifestOf inp.pr known inp.config p)
+    | .lib .. => pure ()
+  return { kind, ifaces := newIfaces, manifest }
+
+/-! ## Reading main back -/
+
+/-- The manifests of the contributions on main, read off their probes. Each
+was accepted by the gate when it merged; this recomputes what the gate
+derived then, so that status needs nothing but the tree. A contribution is
+`verified` when the tree holds a record for it. -/
+def manifestsOf (roots : List Iface) (files : List String) (cfg : Config) (probes : List Probe) :
+    List Contribution × List Refusal :=
+  let known := addNew roots (ifacesOf files)
+  probes.foldl (init := ([], [])) fun (ok, bad) p =>
+    match contribIdOf p.module with
+    | none => (ok, bad)
+    | some id =>
+      match manifestOf id known cfg p with
+      | .ok c => (ok ++ [{ c with verified := files.contains s!"verified/P{id}.json" }], bad)
+      | .error r => (ok, bad ++ [{ r with detail := s!"{p.module}: {r.detail}" }])
+
+/-- What an excision removes from the tree: the contributions' files, their
+verification records, and every link file (links are derived; link again). -/
+def excisePaths (files : List String) (ids : List Nat) : List String :=
+  files.filter fun f =>
+    hasPrefix "Link/" f || ids.any fun id => f == s!"Contrib/P{id}.lean" || f == s!"verified/P{id}.json"
+
+/-! ## The link file -/
+
+/-- The link file, checked on one fresh build of everything it imports:
+every project module it reaches through imports is there and replays
+through the kernel, and the link's `term` has the root as its type and uses only the allowed axioms. -/
+def checkLink (cfg : Config) (root : Iface) (module : String) (probes : List Probe) :
+    Except Refusal Unit := do
+  for p in probes do
+    if !p.found then throw ⟨.probeMissing, p.module⟩
+    if !p.replayOk then throw ⟨.kernelReplay, p.module⟩
+    for i in p.imports do
+      let r := rootOf i
+      if (r == "Spec" || r == "Iface" || r == "Lib" || r == "Contrib") &&
+          !probes.any (·.module == i) then throw ⟨.probeMissing, i⟩
+  let some p := probes.find? (·.module == module) | throw ⟨.probeMissing, module⟩
+  let some c := p.term | throw ⟨.termShape, s!"{module}.term is missing"⟩
+  if c.kind != "def" && c.kind != "theorem" then throw ⟨.termShape, s!"term is a {c.kind}"⟩
+  if !c.domains.isEmpty then throw ⟨.termShape, "the link still requires something"⟩
+  if c.result.const != some root then throw ⟨.termShape, s!"the link's type is not {root}"⟩
+  for a in p.axioms do
+    if !cfg.axioms.contains a then throw ⟨.axioms, a⟩
+
+/-- The gate. -/
+def gate (inp : GateInput) : Decision :=
+  if !inp.mergeable then .refuse ⟨.notMergeable, ""⟩ else
+  match scope inp with
+  | .error r => .refuse r
+  | .ok (kind, ts) =>
+    match inp.buildOk with
+    | none => .needBuild (ts.map Target.module)
+    | some false => .refuse ⟨.buildFailed, ""⟩
+    | some true =>
+      if let some f := inp.tampered.head? then .refuse ⟨.buildTampered, f⟩ else
+      match content inp kind ts with
+      | .error r => .refuse r
+      | .ok a => .accept a
+
+end Rave

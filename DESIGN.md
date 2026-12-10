@@ -225,12 +225,14 @@ parameter (§8.3).
 rave.toml                 project config: backend, roots, gate mode, policies
 Spec/                     root interfaces and their vocabulary (maintainers)
 Iface/P<n>/<Name>.lean    contributed interfaces, one per file, immutable
-Lib/                      shared definitions and lemmas, additive
-Contrib/P<n>.lean         one contribution per file
-Link/                     bot only: the assembled root, and a flat export
+Lib/P<n>/<Name>.lean      shared definitions and lemmas, immutable (§5.4)
+Contrib/P<n>.lean         one contribution per file, immutable
+Link/R<k>.lean            bot only: an assembled root (§5.5)
 verified/                 bot only: verification records (§6.2)
-gate/                     the gate's own Lean and scripts (maintainers)
 ```
+
+The gate's code is not in the project repository. It is this tool, at a
+version the maintainers choose.
 
 `n` is the number of the pull request that added the file.
 
@@ -250,31 +252,67 @@ introduce the same specification under two ids. An adapter joins them: when
 the types agree, `fun x => x` is a plan from one to the other, and anyone can
 contribute it.
 
-A contribution file declares one public constant. A trusted metaprogram in
-`gate/` reads its type and derives `requires` and `provides`: the type must be
-`I₁ → … → Iₙ → I` with each name a constant of `Spec/` or `Iface/`, or
-`False`. The contributor declares no manifest, so there is none to get wrong.
+A contribution file declares the constant `Contrib.P<n>.term`, and beside it
+whatever helpers it needs. The probe (§4.5) reads the constant's type from
+the compiled file, and the core derives `requires` and `provides` from it:
+the type must be `I₁ → … → Iₙ → I`, read as written with nothing unfolded,
+each `Iₖ` the name of a root or of an interface on main or in the same PR,
+and `I` one of those or `False`. `False` among the requirements is refused,
+and so is a universe parameter or a type that mentions an earlier argument.
+The contributor declares no manifest, so there is none to get wrong.
 
 ### 4.5 File rules
 
-- `Iface/` files hold definitions only (`def`, `structure`, `inductive`,
-  `abbrev`). No syntax, macros, elaborators, attributes, instances or
-  `initialize`: a fill written by someone else imports this file.
-- `Contrib/` files may import `Spec/`, `Iface/`, `Lib/` and other `Contrib/`
-  files (for reuse). They may not contain `sorry`, `admit`, `axiom`,
-  `unsafe`, `partial`, `implemented_by`, `extern`, `opaque`, or global
-  attributes, instances and notation. `native_decide` is a project setting,
-  off by default.
-- **Namespaces.** Every declaration of `Contrib/P<n>.lean` is inside the
-  namespace `Contrib.P<n>`, and every declaration of `Iface/P<n>/<Name>.lean`
-  inside `Iface.P<n>.<Name>`. The gate checks this on the compiled file, not the
-  text. Without it two contributions that each pass can both declare a
-  top-level `helper`, and the link step then fails with "environment already
-  contains 'helper'" (`examples/lean/clash/`). With it, contributions accepted
-  independently can always be imported together. `Lib/` has no such
-  partition, which is why library PRs are merged one at a time against a full
-  rebuild (§5.4).
-- The lexical scan for these is a pre-check. The gate is the authority.
+The rules are checked on the compiled module, not on its text. A file can
+extend Lean's syntax as it is read, so no scan of the text can be relied on,
+and the compiled module is what later files import. A separate program, the
+probe, reads the `.olean` file and reports what it holds; the core decides.
+Nothing the file's author wrote runs in the probe, with one guarded exception
+(§6.6).
+
+For every new module:
+
+- **Kernel replay.** Its declarations are checked again by the kernel, on top
+  of its imports. A compiled file can hold a theorem the kernel never saw
+  (`debug.skipKernelTC`); replay refuses it.
+- **Declarations.** No `axiom`. No `opaque`, which rules out `partial`.
+  Nothing `unsafe`, except the copies the compiler makes of recursive
+  functions, each confirmed by the kernel (§6.6).
+- **Namespace.** Every declaration of `Contrib/P<n>.lean` is inside
+  `Contrib.P<n>`, of `Iface/P<n>/<Name>.lean` inside `Iface.P<n>.<Name>`, of
+  `Lib/P<n>/<Name>.lean` inside `Lib.P<n>.<Name>`. A private name must carry
+  the module's own private prefix. Without this rule two contributions that
+  each pass can both declare a top-level `helper`, and the link step then
+  fails with "environment already contains 'helper'" (`examples/lean/clash/`).
+  With it, modules accepted independently can always be imported together,
+  and no contribution can add a name under the specification's namespace.
+- **Extensions.** A module may add entries only to listed environment
+  extensions. The default list is what a corpus of ordinary definitions,
+  structures, derived instances, recursive functions and proofs touched: 44
+  extensions on Lean 4.35.0 (`tests/corpus/Benign.lean`). Notation, macros,
+  syntax, elaborators, `implemented_by`, `extern`, `export`, `csimp`,
+  `initialize` and exported aliases all add to extensions that are not
+  listed, and are refused for that reason. So is `local notation`: it leaves
+  an entry. `@[simp]`, `@[grind]`, instances, `@[inline]` and `@[specialize]`
+  are accepted. They change how a module that imports this one elaborates,
+  and that module's term is still checked against a type fixed elsewhere.
+- **Axioms.** Everything the module declares depends only on the project's
+  whitelist (default `propext`, `Classical.choice`, `Quot.sound`). `sorry` is
+  refused here. On Lean 4.35.0 each `native_decide` declares an axiom of its
+  own, so it is refused as a declaration.
+- **Imports**, by root. `Spec`, `Iface` and `Lib` are always allowed.
+  `Contrib` is allowed only from a contribution: an interface or a library
+  file cannot depend on one. Any other root must be in the project's
+  `import_roots` (default `Init`, `Std`).
+
+An interface file must also declare a constant with the module's own name
+that is a definition or an inductive type, has no universe parameters and no
+arguments, and is a type.
+
+Two consequences were measured and are worth knowing before writing a
+contribution. `deriving Ord` on a recursive type is refused, because Lean
+generates a `partial` function for it. Every other derived instance tried
+(`Repr`, `DecidableEq`, `BEq`, `Hashable`, `Inhabited`) is accepted.
 
 ### 4.6 Imports between contributions
 
@@ -301,16 +339,16 @@ A declaration that many contributions want belongs in `Lib/`.
 ## 5. Contribution kinds and acceptance
 
 Every PR is one kind. The bot labels it from the paths it touches and refuses
-a PR that mixes kinds or changes an existing file outside `Lib/`.
+a PR that mixes library files with others or changes any existing file.
 
 | kind | adds | accepted when |
 |---|---|---|
 | interface | `Iface/P<n>/<Name>.lean` | compiles, follows the file rules |
 | fill / plan | `Contrib/P<n>.lean`, plus any new interfaces it requires | gate passes; type has the shape of §4.4 |
 | refutation | `Contrib/P<n>.lean` of type `I → False` | gate passes |
-| library | new declarations in `Lib/` | gate passes; every existing file still builds |
+| library | `Lib/P<n>/<Name>.lean` | gate passes |
 | link, verification record | `Link/`, `verified/` | bot only |
-| root or gate change | `Spec/`, `gate/`, `rave.toml`, workflows | maintainer review |
+| root or policy change | `Spec/`, `rave.toml`, build files, workflows | maintainer review |
 
 ### 5.1 Plans
 
@@ -348,23 +386,56 @@ root's plans require interfaces that are already solved.
 
 ### 5.4 Library
 
-`Lib/` holds what many components share. It is additive: a PR adds
-declarations and changes none. Because other files import it, a library PR
-must rebuild every file that depends on `Lib/`, and it is refused if any
-breaks (a new `simp` lemma that breaks an existing proof, for example).
+`Lib/P<n>/<Name>.lean` holds what many components share: definitions and
+lemmas in the namespace `Lib.P<n>.<Name>`, under the file rules of §4.5. A
+library file is immutable once merged, like everything else; a correction is
+a new file. A PR that adds library files adds nothing else.
+
+Because library files are named by PR number and never change, a library PR
+is as independent of other PRs as a contribution is. Nothing has to be
+rebuilt when one merges.
+
+An interface may import a library file. Whoever reviews the interface reads
+that file too (§7).
+
+### 5.5 Link
+
+The link of a root is a file `Link/R<k>.lean` that the bot generates from the
+contributions chosen for each interface (by default, the witnesses of §3):
+one definition per interface in dependency order, each applying a
+contribution's `term` to the definitions before it, and last a `term` of the
+root's type.
+
+The bot checks the link on a build made from nothing, not on its cached
+build of main: every project module the link reaches through imports is
+probed and replayed there, and the link's `term` must have the root as its
+type and depend only on whitelisted axioms. Only then is the file committed.
 
 ## 6. The gate
 
 ### 6.1 Compile tier (every PR)
 
-1. Scope: the PR's paths match its kind; nothing existing is modified.
-2. Lexical pre-check (§4.5).
-3. Build the new files in a sandbox (§6.3).
-4. From a gate-owned file that imports the contribution: the axioms of its
-   constant are within the project's whitelist (default `propext`,
-   `Classical.choice`, `Quot.sound`), and its type has the required shape.
-   The contribution's own file is never asked to report on itself.
-5. Interface tests, if the interface has any (§7).
+1. **Scope**, decided before anything of the PR is compiled, on the tree the
+   merge would produce. Every changed path must be an added regular file
+   (mode 100644) at `Iface/P<n>/<Name>.lean`, `Lib/P<n>/<Name>.lean` or
+   `Contrib/P<n>.lean`, with `n` the PR's own number. Everything else is
+   refused: a modified or deleted file, any other path (`Spec/`, `rave.toml`,
+   the lakefile, the toolchain file, `Link/`, `verified/`, workflows), a
+   symlink, an executable bit, another PR's number, library files mixed with
+   others, a PR that does not merge cleanly.
+2. **Build** the new modules in a copy of the bot's own build of main, in a
+   sandbox (§6.3). The compiled files of modules already on main must come
+   out byte for byte as they went in; a build that rewrote one is refused.
+3. **Probe** the new modules (§4.5).
+4. **Decide.** The file rules of §4.5. For a contribution, `requires` and
+   `provides` from the type of `term` (§4.4). Single-interface refutations
+   only, unless the project allows sets.
+5. Interface tests, if the interface has any (§7). Not built yet.
+6. **Merge** exactly what was checked: the merge commit is made from the tree
+   that was built, and main is moved to it by compare-and-swap. If main moved
+   in the meantime nothing is merged and the PR is checked again against the
+   new main. A push to the PR's branch after the check changes nothing: the
+   commit that was checked is the one merged.
 
 Passing gives evidence level `compiled`.
 
@@ -419,7 +490,13 @@ Elaborating a Lean file runs arbitrary code. So:
   in a sandbox (Landlock or an equivalent).
 - The workflow and gate code that run are those of main, never the PR's.
 - Only the bot merges, after the gate passes on the PR rebased on main.
-- `Spec/`, `gate/`, `rave.toml` and the workflows are protected paths.
+- `Spec/`, `rave.toml`, the build files and the workflows are protected by
+  the scope rule (§6.1): a PR may only add files in three directories.
+
+The local bot of build-order step 1 has no sandbox. It runs a build in its
+own process group under a time limit, kills the group afterwards, and
+compares the compiled files of main before and after. That catches a build
+that rewrites main's compiled files; it does not confine one.
 
 ### 6.4 What the gate assumes about Git and GitHub
 
@@ -446,6 +523,58 @@ on the first.
 interface `False` with nothing requiring it, so that a contributor who finds
 a way past the gate has a place to show it. A reward for filling it belongs
 with incentives, later.
+
+### 6.6 Compiled code
+
+The kernel checks terms. What runs is compiled code. For a root that is a
+program, the guarantee wanted is that the compiled program computes the
+checked term, and Lean offers several ways to make the two differ. A
+contributor is assumed to try them.
+
+`implemented_by`, `extern`, `export`, `csimp` and initializers are extension
+entries and are refused (§4.5). `partial` and `opaque` are refused as
+declarations.
+
+One way is not an attribute. For every recursive function `f`, Lean keeps an
+unsafe copy `f._unsafe_rec` whose body calls itself, and the compiler
+generates code from the copy, not from `f`. Every recursive function has
+one, so they cannot simply be refused. But a file can also declare such a
+constant by hand. Measured: with `def f (n : Nat) := n + 1` and a
+hand-written `unsafe def f._unsafe_rec (n : Nat) := 42`, in either order,
+the kernel proves `f 0 = 1` and `#eval f 0` prints `42`.
+
+So for each copy the probe has the kernel check a theorem: with `B` the
+copy's body, every `g._unsafe_rec` in it read as `g`, the statement
+`∀ xs, f xs = B xs` must be proved by the unfolding lemma Lean derives for
+`f`. If it holds, code generated from the copy computes `f` whenever it
+terminates. In the test corpus all eleven honest copies pass (structural,
+well-founded, mutual and local recursion, derived instances). The
+hand-written ones fail: Lean derives no unfolding lemma for a function that
+is not recursive, and a hand-written copy cannot be paired with one that is,
+because the names clash.
+
+To run this check the probe loads the module's extension data, and loading
+can run code the module's author wrote (an initializer, a parser). It does so
+only when every contributed module in sight adds entries to listed
+extensions alone, and initializers are never listed.
+
+Not covered:
+
+- **Contributions that can reach Lean's own API.** A project that lets
+  contributions import `Lean`, directly or through a library that exports it
+  (Mathlib does), lets code that runs during elaboration edit the
+  environment, including the compiled code stored for a definition. Kernel
+  replay catches a forged theorem. Nothing yet catches altered compiled code.
+  Under the default import roots the API is out of reach: `import
+  Std.Tactic.Do` does not expose `Lean.Elab.Command`. For a project that
+  needs Mathlib and an executable root, this is open (§12).
+- **The compiler** and the overrides inside Lean's own library are trusted.
+- **Builds that differ.** Elaboration can behave differently from one run to
+  the next. The gate judges the build it ran, which is why a link is checked
+  on a build of its own (§5.5).
+
+None of this affects the kernel-level claim, that `term` has its type and
+uses only whitelisted axioms.
 
 ## 7. What the checker does not settle
 
@@ -517,7 +646,8 @@ comments, with main's history, are enough for anyone to rebuild the ledger.
 This matters once credit is worth something.
 
 Every record has: an id, a timestamp, the kind, the GitHub account, the PR,
-and the commit. By kind:
+the commit, and the digest of the record before it, so that a removed or
+altered record shows. By kind:
 
 | record | extra fields |
 |---|---|
@@ -576,11 +706,41 @@ its plan and link on the standard three axioms and its two runs; one level of
 `@[specialize]`; the name clash between two bare contributions and its
 absence under the namespace rule (`examples/lean/clash/`).
 
-Not tested: nested plans (a plan applied to a plan) for both checking and
-specialization; frame conditions across an abstract callee; exception-heavy
-monad stacks in bundle form; whether Comparator accepts a non-`Prop`
-definition as a challenge target; the trusted metaprogram of §4.4; imports
-between contributions and the cascade on excision; any CI.
+Build-order step 1 (§14), on Lean v4.35.0, a toy project with three roots
+(`tests/`, 12 tests, about two minutes):
+
+- The core's checks (§13.3) on 3,000 generated projects and 6,000 generated
+  PRs, with no failure, and with a count of how often each property's
+  antecedent was met. Two controls: selecting the first merged provider of
+  each interface, in place of its witness, fails to link a solved interface
+  over a thousand times in those projects, and a second PR under an already
+  merged number is refused.
+- A project's life, through the real build: a plan with its interface, an
+  identity plan merged before any fill, a fill, a library file, a fill that
+  imports it, a second fill that imports the first, the benign corpus; status
+  after each; the link of the `PayAll` root, which skips the identity plan,
+  and its two runs; an excision that takes the importing fill and the link
+  with it; a new fill and a new link. Manifests recorded in the ledger equal
+  those read back from main alone.
+- A refuted interface and the plan it kills.
+- 24 PRs refused on scope before any build, and 41 refused on what the
+  compiled file holds, each with the expected refusal: `sorry`, an axiom,
+  `native_decide`, `partial`, `unsafe`, hand-written compiler copies,
+  `implemented_by`, `extern`, `export`, `csimp`, `initialize`, notation,
+  macros, names outside the namespace, a theorem forged with the kernel
+  switched off, a build that overwrites a compiled spec file, wrong type
+  shapes, and wrong interface files among them.
+- Main moving between check and merge (checked again, then merged), a push
+  after the check (not merged), a PR from an old main.
+
+Not tested: a real hosting service, CI, or a sandbox; the strong tier;
+verification records (the `verified` level is computed but nothing writes a
+record yet); interface tests; claims; nested plans (a plan applied to a plan)
+for specialization; frame conditions across an abstract callee;
+exception-heavy monad stacks in bundle form; whether Comparator accepts a
+non-`Prop` definition as a challenge target; a project with dependencies
+beyond `Std`. The alarm is exercised only on generated data: producing it
+for real needs an inconsistency.
 
 ## 12. Open questions
 
@@ -596,11 +756,17 @@ Each has a proposed default for version 1.
 4. Abuse limits. Default: a first-time account's PR needs a maintainer's
    approval before CI runs, and open PRs per account are capped.
 5. Where the bot's storage for the ledger is (§9).
+6. The execution guarantee for a project whose contributions can reach
+   Lean's API (§6.6). Candidates: generate the final program's code again
+   from checked definitions in a build no contributor code runs in; or
+   restrict such projects to roots that are propositions.
 
 Decided: contribution files may import each other (§4.6); a contribution's id
 is its PR number, and an interface's is its PR number and name (§4.4); the
 ledger is kept outside the project repository (§9), verification records
-inside it (§6.2); the core is written in Lean and the shell in Python (§13).
+inside it (§6.2); the core is written in Lean and the shell in Python (§13);
+library files are named by PR number and immutable (§5.4); file rules are
+checked on the compiled module (§4.5).
 
 ## 13. Implementation
 
@@ -617,6 +783,12 @@ clock (the time is an input). It holds:
 - the gate's decision on a PR, given what was observed about it (§5, §6.1);
 - the bot's step: from the current state and one event, the new ledger
   records and the actions to take (merge, comment, close, excise).
+
+As built (`RaveCore/`, importing nothing beyond `Init`): the model, status,
+link, the gate decision, reading manifests back from main, the link check
+and the excision set. The bot's step as one function is not there yet: the
+Python bot sequences gate, merge and ledger entry itself, and each decision
+in that sequence is the core's. `RaveCli/` is the JSON boundary.
 
 It is written in Lean from the start and compiled to one executable that
 reads and writes JSON. There is no second implementation in another language,
@@ -639,10 +811,11 @@ Nothing is proved about the shell. Whether it is right is a question about
 Git and GitHub, and those assumptions are listed in §6.4, each with a test
 and a runtime watch.
 
-One piece of Lean sits on the shell's side: the metaprogram that reads a
-compiled contribution and reports its type, axioms, declared names and
-imports (§4.4). It runs inside Lean's elaborator, it is small, and it is
-trusted, not proved.
+One piece of Lean sits on the shell's side: the probe, a program that reads
+a compiled module and reports its declarations, extension entries, axioms,
+imports and the type of its designated constant, after replaying it through
+the kernel (§4.5, §6.6). It never elaborates source text. It is small, and
+it is trusted, not proved.
 
 ### 13.3 What is stated and proved
 
@@ -674,9 +847,8 @@ Independence:
   the other merges, in either order.
 
 This holds because everything a PR adds is named by its own number: its
-paths and its namespaces cannot meet another PR's. It does not cover library
-PRs (§5.4), and a project that refuses duplicate fills (§8.2) gives it up for
-two fills of one interface.
+paths and its namespaces cannot meet another PR's. A project that refuses
+duplicate fills (§8.2) gives it up for two fills of one interface.
 
 The proofs use the same axiom whitelist the project imposes on contributions,
 and nothing else.
@@ -688,23 +860,27 @@ an executable check, run over scripted and fuzzed inputs; that is cheap and
 finds most problems. Proofs come after the pilot, once the design has stopped
 moving: a proof written before then would be redone.
 
-Not proved, at any stage: the shell, the metaprogram, the sandbox, the Lean
+The statements are in `RaveCore/Statements.lean`, none proved yet; their
+executable forms are in `RaveCore/Checks.lean` and the generator in
+`RaveCore/Fuzz.lean`.
+
+Not proved, at any stage: the shell, the probe, the sandbox, the Lean
 kernel, the strong-tier tools, GitHub.
 
 ## 14. Build order
 
-1. **Core, gate and shell on a toy project.** The Lean core with its
-   statements as executable checks, the trusted metaprogram, the compile
-   tier, status and the ledger, driven by scripted contributors including
-   adversarial ones (added axiom, redefined notation, modified spec file,
-   mixed-kind PR, a top-level name that clashes, a push between check and
-   merge).
+1. **Core, gate and shell on a toy project.** Done (§11). The Lean core with
+   its statements as executable checks, the probe, the compile tier, status,
+   link, excision and the ledger, driven by scripted contributors including
+   adversarial ones. It runs against a local bare repository, with the bot
+   handing out PR numbers.
 2. **Strong tier by hand, on an executable root.** Before any bot: split the
    `PayAllSpec` example into interface, plan and fill files under the layout
    of §4.4; check the linked definition against the root interface with the
    strong-tier tools; then rebuild the same link in a clean checkout from the
    recorded contribution ids alone. This settles whether those tools accept
-   a definition that is not a proposition, which the design depends on.
+   a definition that is not a proposition, which the design depends on, and
+   it is where the open case of §6.6 is decided.
 3. **`rave submit`** from hole-style files, with `vibe` as the first client.
 4. **Orchestrator adapter**: an open interface as the root goal of a private
    swarm.

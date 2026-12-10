@@ -1,0 +1,205 @@
+"""A project from its first plan to a linked, running root, and after."""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from support import ProjectCase, chain_ok, offer
+from sources import (FILL, FOLD, IDENTITY, MAX, NEG, NEG_PLAN, NEG_REFUTED, PLAN, REUSE,
+                     WITHDRAW, benign, fill_in, pos)
+from rave import shell
+
+
+class Life(ProjectCase):
+    def test_life(self):
+        hub, bot = self.hub, self.bot
+
+        s = bot.status()
+        self.assertEqual(s["open"], ["Spec.PayAll", "Spec.MaxSpec", "Spec.Pos"])
+        self.assertEqual(s["witnesses"], [])
+
+        # P1: a plan for PayAll, with the interface it introduces.
+        p1 = self.merge("alice", lambda n: {
+            f"Iface/P{n}/Withdraw.lean": fill_in(WITHDRAW, n),
+            f"Contrib/P{n}.lean": fill_in(PLAN, n)})
+        w = f"Iface.P{p1}.Withdraw"
+        s = bot.status()
+        self.assertIn(w, s["open"])
+        self.assertEqual(s["solved_roots"], [])
+        self.assertEqual(s["contributions"],
+                         [{"id": p1, "provides": "Spec.PayAll", "requires": [w], "imports": [],
+                           "verified": False}])
+
+        # P2: a plan that goes nowhere, merged before any fill exists.
+        p2 = self.merge("mallory", lambda n: {f"Contrib/P{n}.lean": fill_in(IDENTITY, n, W=p1)})
+        self.assertEqual(bot.status()["solved_roots"], [])
+
+        # P3: the fill. PayAll is solved, and its witnesses skip the loop.
+        p3 = self.merge("bob", lambda n: {f"Contrib/P{n}.lean": fill_in(FILL, n, W=p1)})
+        s = bot.status()
+        self.assertEqual(s["solved_roots"], ["Spec.PayAll"])
+        self.assertEqual({x["iface"]: x["contrib"] for x in s["witnesses"]},
+                         {w: p3, "Spec.PayAll": p1})
+        self.assertNotIn(w, s["open"])
+        self.assertFalse(s["alarm"])
+
+        # P4, P5: a library file, and a fill of another root that imports it.
+        p4 = self.merge("carol", lambda n: {f"Lib/P{n}/Fold.lean": fill_in(FOLD, n)})
+        p5 = self.merge("carol", lambda n: {f"Contrib/P{n}.lean": fill_in(MAX, n, L=p4)})
+        # P6: a second fill of Withdraw that imports the first one's code.
+        p6 = self.merge("dave", lambda n: {f"Contrib/P{n}.lean": fill_in(REUSE, n, W=p1, F=p3)})
+        # P7: ordinary Lean of many kinds is accepted under the default policy.
+        self.merge("erin", lambda n: {f"Lib/P{n}/Benign.lean": benign(n)})
+        s = bot.status()
+        self.assertEqual(sorted(s["solved_roots"]), ["Spec.MaxSpec", "Spec.PayAll"])
+        self.assertEqual(s["open"], ["Spec.Pos"])
+        by_id = {c["id"]: c for c in s["contributions"]}
+        self.assertEqual(by_id[p6]["imports"], [p3])
+
+        # At the verified level nothing is solved: no verification records yet.
+        self.assertEqual(bot.status("verified")["solved_roots"], [])
+
+        # The ledger's manifests are what main alone gives back.
+        ledger = bot.ledger()
+        accepted = [e["decision"]["manifest"] for e in ledger
+                    if e["event"] == "gate" and e["decision"]["decision"] == "accept"
+                    and e["decision"]["manifest"]]
+        self.assertEqual(accepted, s["contributions"])
+
+        # A selection that picks the loop does not link; the default does.
+        looped = shell.core({"op": "link", "contributions": s["contributions"],
+                             "root": "Spec.PayAll", "selection": [["Spec.PayAll", p1], [w, p2]]})
+        self.assertFalse(looped["ok"])
+        self.assertFalse(bot.link("Spec.Pos")["ok"])
+        link = bot.link("Spec.PayAll")
+        self.assertTrue(link["ok"], link)
+        self.assertEqual([(b["iface"], b["contrib"]) for b in link["bindings"]],
+                         [(w, p3), ("Spec.PayAll", p1)])
+        self.assertIn(link["path"], hub.files(self.main()))
+
+        # The linked root runs, and does what its specification says.
+        with tempfile.TemporaryDirectory() as tmp:
+            hub.export(self.main(), Path(tmp))
+            (Path(tmp) / "Run.lean").write_text(
+                "import Link.R1\n"
+                "def render (r : EStateM.Result String Nat Unit) : String :=\n"
+                "  match r with | .ok _ s => s!\"ok {s}\" | .error e s => s!\"err {e} {s}\"\n"
+                "#eval render ((Link.R1.term.payAll [1, 2, 3]).run 10)\n"
+                "#eval render ((Link.R1.term.payAll [1, 2, 30]).run 10)\n")
+            ok, log = shell.build(Path(tmp), ["Link.R1"])
+            self.assertTrue(ok, log)
+            rc, out = shell.run_bounded(["lake", "env", "lean", "Run.lean"], Path(tmp), 300)
+            self.assertEqual(out.split("\n")[:2], ['"ok 4"', '"err insufficient funds 7"'], out)
+
+        # Excising the fill takes its importer with it, and the link.
+        before = self.main()
+        cut = bot.excise(p3, "strong tier rejected it (simulated)")
+        self.assertEqual(sorted(cut["removed"]), [p3, p6])
+        files = hub.files(self.main())
+        self.assertNotIn(f"Contrib/P{p3}.lean", files)
+        self.assertNotIn(f"Contrib/P{p6}.lean", files)
+        self.assertFalse([f for f in files if f.startswith("Link/")])
+        self.assertIn(f"Contrib/P{p1}.lean", files)
+        s = bot.status()
+        self.assertEqual(s["solved_roots"], ["Spec.MaxSpec"])
+        self.assertIn(w, s["open"])
+        self.assertEqual(hub.out("rev-parse", f"{self.main()}^"), before)
+
+        # Somebody fills it again, and the root links again.
+        self.merge("frank", lambda n: {f"Contrib/P{n}.lean": fill_in(FILL, n, W=p1)})
+        self.assertTrue(bot.link("Spec.PayAll")["ok"])
+
+        events = [e["event"] for e in bot.ledger()]
+        self.assertEqual(events.count("merged"), 8)
+        self.assertEqual(events.count("excised"), 1)
+        self.assertTrue(chain_ok(bot.ledger_path))
+        gate = next(e for e in bot.ledger() if e["event"] == "gate")
+        self.assertEqual(gate["author"], "alice")
+        self.assertTrue(all(len(c["blob"]) == 40 for c in gate["changes"]))
+
+
+class Refutation(ProjectCase):
+    def test_refuted_interface_and_dead_plan(self):
+        bot = self.bot
+        x = self.merge("alice", lambda n: {
+            f"Iface/P{n}/Neg.lean": fill_in(NEG, n), f"Contrib/P{n}.lean": fill_in(NEG_PLAN, n)})
+        neg = f"Iface.P{x}.Neg"
+        self.assertIn(neg, bot.status()["open"])
+        self.merge("bob", lambda n: {f"Contrib/P{n}.lean": fill_in(NEG_REFUTED, n, X=x)})
+        s = bot.status()
+        self.assertEqual(s["refuted"], [neg])
+        self.assertEqual(s["dead"], [x])
+        self.assertNotIn(neg, s["open"])
+        self.assertIn("Spec.Pos", s["open"])
+        self.assertFalse(s["alarm"])
+
+
+class Races(ProjectCase):
+    def test_main_moves_between_check_and_merge(self):
+        hub, bot = self.hub, self.bot
+        a, b = bot.open_pr("alice"), bot.open_pr("bob")
+        base = self.main()
+        ha = offer(hub, base, {f"Contrib/P{a}.lean": pos(a)})
+        hb = offer(hub, base, {f"Lib/P{b}/Fold.lean": fill_in(FOLD, b)})
+        fired = []
+
+        def other_merge_lands(pr):
+            if pr == a and not fired:
+                fired.append(pr)
+                self.assertEqual(bot.submit(b, hb)["decision"], "accept")
+
+        bot.before_merge = other_merge_lands
+        try:
+            r = bot.submit(a, ha)
+        finally:
+            bot.before_merge = lambda pr: None
+        self.assertEqual(r["decision"], "accept")
+        raced = [e for e in bot.ledger() if e["event"] == "raced"]
+        self.assertEqual([(e["pr"], e["base"]) for e in raced], [(a, base)])
+        # It was checked again on the main that had moved, and merged onto that.
+        b_merge = next(e["commit"] for e in bot.ledger() if e["event"] == "merged" and e["pr"] == b)
+        self.assertEqual(r["base"], b_merge)
+        self.assertEqual(hub.out("rev-parse", f"{r['commit']}^1"), b_merge)
+        files = hub.files(self.main())
+        self.assertIn(f"Contrib/P{a}.lean", files)
+        self.assertIn(f"Lib/P{b}/Fold.lean", files)
+        self.assertEqual(sum(1 for e in bot.ledger() if e["event"] == "gate" and e["pr"] == a), 2)
+
+    def test_a_push_after_the_check_is_not_merged(self):
+        hub, bot = self.hub, self.bot
+        n = bot.open_pr("mallory")
+        checked = offer(hub, self.main(), {f"Contrib/P{n}.lean": pos(n)})
+        pushed = []
+
+        def branch_moves(pr):
+            # The contributor pushes again once the check has passed.
+            pushed.append(offer(hub, checked, {"Spec/Pos.lean": "def Spec.Pos : Type := Nat\n"}))
+
+        bot.before_merge = branch_moves
+        try:
+            r = bot.submit(n, checked)
+        finally:
+            bot.before_merge = lambda pr: None
+        self.assertEqual(r["decision"], "accept")
+        self.assertTrue(pushed)
+        self.assertEqual(hub.out("rev-parse", f"{r['commit']}^2"), checked)
+        self.assertEqual(hub.read(self.main(), "Spec/Pos.lean"),
+                         (Path(__file__).parent / "toy/Spec/Pos.lean").read_bytes())
+        # Offering the pushed commit under the same number is a new check, and fails it.
+        again = bot.submit(n, pushed[0])
+        self.assertEqual((again["decision"], again["code"]), ("refuse", "not_added"))
+
+    def test_a_pull_request_from_an_old_main(self):
+        hub, bot = self.hub, self.bot
+        old = self.main()
+        self.merge("alice", lambda n: {f"Lib/P{n}/Fold.lean": fill_in(FOLD, n)})
+        n = bot.open_pr("bob")
+        r = bot.submit(n, offer(hub, old, {f"Lib/P{n}/Fold.lean": fill_in(FOLD, n)}))
+        self.assertEqual(r["decision"], "accept")
+        self.assertNotEqual(r["base"], old)
+        self.assertEqual(hub.out("rev-parse", f"{r['commit']}^2^"), old)
+
+
+if __name__ == "__main__":
+    unittest.main()
