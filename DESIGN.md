@@ -214,11 +214,19 @@ rave.toml                 project config: backend, roots, gate mode, policies
 Spec/                     root interfaces and their vocabulary (maintainers)
 Iface/<Name>.lean         contributed interfaces, one per file, immutable
 Lib/                      shared definitions and lemmas, additive
-Contrib/<Iface>/<id>.lean one contribution per file
+Contrib/<Iface>/P<n>.lean one contribution per file; n is its PR number
 Link/                     generated: the assembled root, and a flat export
 gate/                     the gate's own Lean and scripts (maintainers)
-ledger/                   generated: append-only records (§9)
 ```
+
+**Ids.** A contribution's id is the number of the pull request that carries
+it, and a PR carries exactly one contribution. The number is assigned by
+GitHub and never reused, so ids are unique without any assumption about
+hashes. A contributor opens the PR as a draft to learn the number, then pushes
+the file. The author is recorded in the ledger by account id, not in the file
+name: a GitHub login may contain a hyphen, which is not valid in a Lean
+module name, and logins can be renamed. File hashes appear in the ledger as
+audit data only (§9); nothing's identity or correctness rests on them.
 
 A contribution file declares one public constant. A trusted metaprogram in
 `gate/` reads its type and derives `requires` and `provides`: the type must be
@@ -267,8 +275,8 @@ a PR that mixes kinds or changes an existing file outside `Lib/`.
 | kind | adds | accepted when |
 |---|---|---|
 | interface | `Iface/<Name>.lean` | compiles, follows the file rules, name unused |
-| fill / plan | `Contrib/<I>/<id>.lean`, plus any new interfaces it requires | gate passes; type has the shape of §4.4 |
-| refutation | `Contrib/<I>/<id>.lean` of type `I → False` | gate passes |
+| fill / plan | `Contrib/<I>/P<n>.lean`, plus any new interfaces it requires | gate passes; type has the shape of §4.4 |
+| refutation | `Contrib/<I>/P<n>.lean` of type `I → False` | gate passes |
 | library | new declarations in `Lib/` | gate passes; every existing file still builds |
 | link | `Link/` | bot only |
 | root or gate change | `Spec/`, `gate/`, `rave.toml`, workflows | maintainer review |
@@ -393,8 +401,9 @@ per open interface. A party picks work from either.
 
 ### 8.2 Claims
 
-Claims are advisory. A draft PR or an issue comment says "working on this"
-and expires after `claim_ttl_hours` without a push. A claim never blocks: a
+Claims are advisory. A draft PR says "working on this" and expires after
+`claim_ttl_hours` without a push. It is the same draft PR that gives the
+contribution its id (§4.4), so claiming costs nothing extra. A claim never blocks: a
 valid contribution from anyone merges. A claim that blocked would invite
 squatting, and with alternatives allowed there is nothing for it to protect.
 
@@ -419,8 +428,18 @@ because alternatives are useful at link time. A project can turn this off.
 ## 9. Ledger: credit and audit
 
 Git history of main shows what merged. It does not show what was rejected,
-who claimed what, or what the gate ran. The bot therefore appends records to
-`ledger/` (JSON lines, one file per month, written only by the bot).
+who claimed what, or what the gate ran. The bot therefore keeps a ledger:
+append-only JSON lines that only it writes.
+
+The ledger is not part of the project repository. Contributors do not need
+it to work: status is computed from main, claims are draft PRs, and a
+rejection's reason is on the PR. It is kept in the bot's own storage, which
+must outlive CI runs.
+
+So that the ledger can be checked, the bot also posts each gate decision on
+the PR as a structured comment (the same fields as the ledger record). Those
+comments, with main's history, are enough for anyone to rebuild the ledger.
+This matters once credit is worth something.
 
 Every record has: an id, a timestamp, the kind, the GitHub account, the PR,
 and the commit. By kind:
@@ -489,17 +508,21 @@ between contributions and the cascade on excision; any CI.
 
 ## 12. Open questions
 
-1. Contribution ids: content hash, PR number, or a contributor's slug checked
-   for uniqueness.
-2. Link selection policy when several solved paths exist.
-3. Whether plans need a screen before merging, and which.
-4. Refutations of a set (`I₁ → I₂ → False`): accepted in version 1, or only
-   single-interface refutations.
-5. Where the ledger lives: `ledger/` on main, or a separate branch.
-6. Rate limits per account, and whether a new account's PRs need approval to
-   run CI.
+Each has a proposed default for version 1.
 
-Decided: contribution files may import each other (§4.6).
+1. Link selection when several solved paths exist. Default: first merged; a
+   project may choose fastest on the interface's tests.
+2. Whether plans need a screen before merging. Default: none; rely on
+   refutations and the audit trail.
+3. Refutations of a set (`I₁ → I₂ → False`). Default: single-interface
+   refutations only.
+4. Abuse limits. Default: a first-time account's PR needs a maintainer's
+   approval before CI runs, and open PRs per account are capped.
+5. Where the bot's storage for the ledger is (§9).
+
+Decided: contribution files may import each other (§4.6); a contribution's id
+is its PR number (§4.4); the ledger is kept outside the project repository
+(§9).
 
 ## 13. Build order
 
