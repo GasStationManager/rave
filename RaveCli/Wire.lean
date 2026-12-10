@@ -53,7 +53,8 @@ instance : FromJson Probe where
       return { module := ← field j "module", found := false, imports := [], replayOk := false,
                decls := [], extensions := [], axioms := [], self := none, term := none }
     return {
-      module := ← field j "module", found, imports := ← field j "imports",
+      module := ← field j "module", found, isModule := ← fieldD j "is_module" true,
+      imports := ← field j "imports",
       replayOk := ← field j "replay_ok", decls := ← field j "declarations",
       extensions := ← extensionNames j, axioms := ← field j "axioms",
       self := ← optField j "self", term := ← optField j "term" }

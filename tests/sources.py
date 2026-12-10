@@ -14,10 +14,12 @@ def fill_in(text: str, n: int, **refs: int) -> str:
     return text
 
 
-WITHDRAW = """import Std.WP
-import Std.Tactic.Do
+WITHDRAW = """module
+public import Std.WP
+public import Std.Tactic.Do
 open Std.WP
 
+public section
 namespace Iface.P@N@
 
 /-- Take an amount out of the balance, or fail and leave it unchanged. -/
@@ -31,11 +33,13 @@ end Iface.P@N@
 """
 
 # A plan: PayAll from Withdraw, the interface the same pull request introduces.
-PLAN = """import Spec.PayAll
-import Iface.P@N@.Withdraw
+PLAN = """module
+public import Spec.PayAll
+public import Iface.P@N@.Withdraw
 open Std.WP
 set_option experimental.vcgen true
 
+public section
 namespace Contrib.P@N@
 variable (W : Iface.P@N@.Withdraw)
 
@@ -54,16 +58,20 @@ end Contrib.P@N@
 """
 
 # A plan that goes nowhere: Withdraw from Withdraw.
-IDENTITY = """import Iface.P@W@.Withdraw
+IDENTITY = """module
+public import Iface.P@W@.Withdraw
+public section
 namespace Contrib.P@N@
 def term (w : Iface.P@W@.Withdraw) : Iface.P@W@.Withdraw := w
 end Contrib.P@N@
 """
 
-FILL = """import Iface.P@W@.Withdraw
+FILL = """module
+public import Iface.P@W@.Withdraw
 open Std.WP
 set_option experimental.vcgen true
 
+public section
 namespace Contrib.P@N@
 
 def withdraw (amt : Nat) : EStateM String Nat Unit := do
@@ -80,13 +88,17 @@ end Contrib.P@N@
 """
 
 # A second fill of Withdraw that reuses the first one's code by importing it.
-REUSE = """import Contrib.P@F@
+REUSE = """module
+public import Contrib.P@F@
+public section
 namespace Contrib.P@N@
 def term : Iface.P@W@.Withdraw := Contrib.P@F@.term
 end Contrib.P@N@
 """
 
-FOLD = """namespace Lib.P@N@.Fold
+FOLD = """module
+public section
+namespace Lib.P@N@.Fold
 
 def maxOf (a : Nat) (xs : List Nat) : Nat := xs.foldl max a
 
@@ -121,9 +133,11 @@ theorem maxOf_mem (a : Nat) (xs : List Nat) : maxOf a xs = a ∨ maxOf a xs ∈ 
 end Lib.P@N@.Fold
 """
 
-MAX = """import Spec.Max
-import Lib.P@L@.Fold
+MAX = """module
+public import Spec.Max
+public import Lib.P@L@.Fold
 
+public section
 namespace Contrib.P@N@
 open Lib.P@L@.Fold
 
@@ -147,19 +161,24 @@ end Contrib.P@N@
 """
 
 # An interface nothing can meet, a plan that needs it, and its refutation.
-NEG = """namespace Iface.P@N@
-def Neg : Type := { n : Nat // n < 0 }
+NEG = """module
+namespace Iface.P@N@
+@[expose] public def Neg : Type := { n : Nat // n < 0 }
 end Iface.P@N@
 """
 
-NEG_PLAN = """import Spec.Pos
-import Iface.P@N@.Neg
+NEG_PLAN = """module
+public import Spec.Pos
+public import Iface.P@N@.Neg
+public section
 namespace Contrib.P@N@
 def term (x : Iface.P@N@.Neg) : Spec.Pos := ⟨x.val + 1, Nat.succ_pos _⟩
 end Contrib.P@N@
 """
 
-NEG_REFUTED = """import Iface.P@X@.Neg
+NEG_REFUTED = """module
+public import Iface.P@X@.Neg
+public section
 namespace Contrib.P@N@
 def term (x : Iface.P@X@.Neg) : False := Nat.not_lt_zero _ x.property
 end Contrib.P@N@
@@ -170,8 +189,8 @@ GOOD_TERM = "def term : Spec.Pos := ⟨1, by decide⟩"
 
 def pos(n: int, body: str = GOOD_TERM, head: str = "", outside: str = "") -> str:
     """A contribution providing `Spec.Pos`, with `body` inside its namespace."""
-    return (f"import Spec.Pos\n{head}\n{outside}\nnamespace Contrib.P{n}\n{body}\n"
-            f"end Contrib.P{n}\n")
+    return (f"module\npublic import Spec.Pos\n{head}\npublic section\n{outside}\n"
+            f"namespace Contrib.P{n}\n{body}\nend Contrib.P{n}\n")
 
 
 def benign(n: int) -> str:

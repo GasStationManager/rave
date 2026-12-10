@@ -30,6 +30,19 @@ def show_status(s: dict) -> str:
     return "\n".join(lines)
 
 
+def show_program(p: dict | None) -> str:
+    if p is None:
+        return ""
+    if not p["ok"]:
+        return f"\nno program: {p['reason']} {p.get('detail', '')}"
+    text = f"\nprogram {p['path']}\n  sha256 {p['sha256']}\n  from export {p['export_sha256']}"
+    if p["not_compiled"]:
+        text += f"\n  {len(p['not_compiled'])} definitions have no code (see report.json)"
+    for what, same in p.get("same", {}).items():
+        text += f"\n  {what}: {'as recorded' if same else 'DIFFERS from the record'}"
+    return text
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="rave")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -55,6 +68,8 @@ def main(argv: list[str] | None = None) -> int:
     p = bot_cmd("link", "assemble a root and check the result")
     p.add_argument("--root", required=True)
     p.add_argument("--level", choices=["compiled", "verified"], default="compiled")
+    p = bot_cmd("program", "build a link's program again from main, and compare")
+    p.add_argument("--revision", type=int, required=True)
     p = bot_cmd("excise", "remove a contribution and what imports it")
     p.add_argument("--pr", type=int, required=True)
     p.add_argument("--reason", required=True)
@@ -82,13 +97,17 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "link":
             out = bot.link(a.root, a.level)
             text = out["text"] if out["ok"] else f"no link: {out.get('code', out.get('reason'))} {out.get('detail', '')}"
+            text += show_program(out.get("program"))
+        elif a.cmd == "program":
+            out = bot.program(a.revision)
+            text = show_program(out).strip()
         else:
             out = bot.excise(a.pr, a.reason)
             text = "removed: " + ", ".join(f"P{i}" for i in out["removed"])
         print(json.dumps(out, indent=2) if a.json else text)
         if a.cmd == "submit":
             return 0 if out["decision"] == "accept" else 1
-        if a.cmd == "link":
+        if a.cmd in ("link", "program"):
             return 0 if out["ok"] else 1
         return 0
     except ShellError as e:

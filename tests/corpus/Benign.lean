@@ -1,4 +1,6 @@
-import Std
+module
+public import Std
+@[expose] public section
 namespace Lib.PN.Benign
 
 inductive Tree (α : Type) where

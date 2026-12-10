@@ -8,7 +8,8 @@ from pathlib import Path
 from support import TOY
 from rave import shell
 
-CHALLENGE = "import Spec.Pos\n\nnamespace Link.R1\n\ndef term : Spec.Pos := sorry\n\nend Link.R1\n"
+CHALLENGE = ("module\npublic import Spec.Pos\n\npublic section\nnamespace Link.R1\n\n"
+             "def term : Spec.Pos := sorry\n\nend Link.R1\n")
 
 SOLUTIONS = {
     "sound": (True, "def term : Spec.Pos := ⟨1, by decide⟩"),
@@ -36,7 +37,8 @@ class Strong(unittest.TestCase):
                 (dir / "Link").mkdir()
                 (dir / "Link/C1.lean").write_text(CHALLENGE)
                 (dir / "Link/R1.lean").write_text(
-                    f"import Spec.Pos\nnamespace Link.R1\n{body}\nend Link.R1\n")
+                    f"module\npublic import Spec.Pos\n@[expose] public section\n"
+                    f"namespace Link.R1\n{body}\nend Link.R1\n")
                 import json
                 (dir / "Link/R1.comparator.json").write_text(json.dumps(config))
                 accepted, out = shell.strong_check(dir, "Link/R1.comparator.json", paranoid=False)

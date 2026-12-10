@@ -15,10 +15,15 @@ def importRoots : List String := ["Init", "Std"]
 
 /-- The environment extensions a module may add entries to: every extension
 that a corpus of ordinary definitions, structures, derived instances,
-recursive functions and proofs touched on Lean 4.35.0
-(`tests/corpus/Benign.lean`), and nothing else. Syntax, macros, elaborators,
-`implemented_by`, `extern`, `export`, `init`, `csimp` and aliases all add to
-extensions that are not listed, and are refused for that reason. -/
+recursive functions and proofs touched on Lean 4.36.0 in the module system
+(`tests/corpus/Benign.lean`, `tests/corpus/Code.lean` and the toy project's
+files), and nothing else. Syntax, macros, elaborators, `implemented_by`,
+`extern`, `export`, `init`, `csimp` and aliases all add to extensions that
+are not listed, and are refused for that reason.
+
+The compiler's own extensions are listed because an ordinary build fills
+them. A root's program does not depend on what they hold: it is generated
+from the checked terms (`RaveGen.lean`). -/
 def extensions : List String :=
   ["Lean.Compiler.LCNF.UnreachableBranches.functionSummariesExt",
    "Lean.Compiler.LCNF.baseExt",
@@ -60,6 +65,7 @@ def extensions : List String :=
    "_private.Lean.Meta.Constructions.SparseCasesOn.0.Lean.Meta.sparseCasesOnInfoExt",
    "_private.Lean.Meta.MethodSpecs.0.Lean.methodSpecsAttr",
    "_private.Lean.Namespace.0.Lean.namespacesExt",
+   "_private.Lean.OriginalConstKind.0.Lean.privateConstKindsExt",
    "_private.Lean.Structure.0.Lean.structureExt",
    "_private.Lean.Util.CollectAxioms.0.Lean.exportedAxiomsExt",
    "recExt",

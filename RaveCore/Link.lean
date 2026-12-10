@@ -81,13 +81,17 @@ def lineName (bs : List Binding) (i : Iface) : String :=
   | some k => s!"l{k}"
   | none => "_"
 
-/-- The text of `Link/R<rev>.lean`: one definition per binding, then `term`. -/
+/-- The text of `Link/R<rev>.lean`: one definition per binding, then `term`.
+The section is `noncomputable` because the program of a root is not taken from
+this file's compiled code: it is generated from the checked terms. -/
 def render (rev : Nat) (root : Iface) (bs : List Binding) : String :=
-  let imports := (addNew [] (bs.map (·.contrib))).map fun id => s!"import Contrib.P{id}\n"
+  let imports := (addNew [] (bs.map (·.contrib))).map fun id => s!"public import Contrib.P{id}\n"
   let lines := bs.map fun b =>
     let args := b.args.map fun a => " " ++ lineName bs a
     s!"def {lineName bs b.iface} : {b.iface} := Contrib.P{b.contrib}.term{String.join args}\n"
-  String.join imports ++ s!"\nnamespace Link.R{rev}\nnoncomputable section\n\n" ++ String.join lines
+  "module\n" ++ String.join imports
+    ++ s!"\n@[expose] public section\nnamespace Link.R{rev}\nnoncomputable section\n\n"
+    ++ String.join lines
     ++ s!"def term : {root} := {lineName bs root}\n\nend\nend Link.R{rev}\n"
 
 /-- The challenge for a link: the root's type with nothing behind it. A
@@ -95,7 +99,7 @@ checker that compares the link against this file establishes that the link's
 `term` has the root's type as the specification states it. It imports the
 specification and nothing contributed. -/
 def renderChallenge (rev : Nat) (root : Iface) (specModules : List String) : String :=
-  String.join (specModules.map fun m => s!"import {m}\n")
-    ++ s!"\nnamespace Link.R{rev}\n\ndef term : {root} := sorry\n\nend Link.R{rev}\n"
+  "module\n" ++ String.join (specModules.map fun m => s!"public import {m}\n")
+    ++ s!"\npublic section\nnamespace Link.R{rev}\n\ndef term : {root} := sorry\n\nend Link.R{rev}\n"
 
 end Rave

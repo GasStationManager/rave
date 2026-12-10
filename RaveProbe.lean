@@ -6,6 +6,11 @@ import Lean.Replay
 line per module. It reads `.olean` files; it never elaborates source text, so
 nothing a module's author wrote runs here.
 
+A file in Lean's module system compiles to three parts: what importers see,
+what the editor sees, and everything. Importers see a theorem as an axiom and
+an unexposed definition without its body, so the probe reads the last part:
+that is where the declarations are as the kernel has to check them.
+
 This program is trusted and is not part of the proved core. It decides
 nothing: `rave-core` reads its output.
 -/
@@ -62,6 +67,49 @@ def twinOk (env : Environment) (twin : Name) : IO (Option String) := do
     let _ ← (checkTwin twin).run'.toIO ctx { env }
     return none
   catch e => return some (toString e)
+
+/-- For an inductive type `T` with several constructors Lean defines
+`T.ctorIdx` and an unsafe `T.ctorIdx._impl` that reads the constructor's
+index off the object, and tells the compiler to use the second for the
+first. This confirms that a constant of that name is that function:
+`fun xs x => getObjTagNat (T xs) x`. -/
+def ctorIdxImplOk (find : Name → Option ConstantInfo) (n : Name) : Bool :=
+  match n with
+  | .str (.str t "ctorIdx") "_impl" =>
+    match find t, find n with
+    | some (.inductInfo _), some (.defnInfo v) =>
+      let rec body : Expr → Expr
+        | .lam _ _ b _ => body b
+        | e => e
+      match body v.value with
+      | .app (.app (.const ``getObjTagNat _) ty) (.bvar 0) => ty.getAppFn.isConstOf t
+      | _ => false
+    | _, _ => false
+  | _ => false
+
+/-- A compiled module, with its declarations taken from its fullest part and,
+for each extension, the largest number of entries any part holds. -/
+structure Compiled where
+  isModule : Bool
+  imports : Array Import
+  constants : Array ConstantInfo
+  entries : Array (Name × Array EnvExtensionEntry)
+
+def readCompiled (path : System.FilePath) : IO Compiled := do
+  let (main, _) ← readModuleData path
+  if !main.isModule then
+    return { isModule := false, imports := main.imports, constants := main.constants,
+             entries := main.entries }
+  let parts ← readModuleDataParts
+    #[path, path.addExtension "server", path.addExtension "private"]
+  let some (full, _) := parts.back? | throw (IO.userError s!"{path}: no parts")
+  let mut entries : Array (Name × Array EnvExtensionEntry) := #[]
+  for (md, _) in parts do
+    for (n, es) in md.entries do
+      match entries.findIdx? (·.1 == n) with
+      | some i => if es.size > entries[i]!.2.size then entries := entries.set! i (n, es)
+      | none => entries := entries.push (n, es)
+  return { isModule := true, imports := full.imports, constants := full.constants, entries }
 
 def kindOf : ConstantInfo → String
   | .axiomInfo _ => "axiom"
@@ -134,18 +182,23 @@ def constJson (find : Name → Option ConstantInfo) (n : Name) : Json :=
 path (the toolchain, the project's dependencies) is the maintainers'. -/
 def projectRoots : List Name := [`Spec, `Iface, `Lib, `Contrib, `Link]
 
-def extensionsOf (md : ModuleData) : Array Name :=
-  md.entries.filter (·.2.size > 0) |>.map (·.1)
+def extensionsOf (c : Compiled) : Array Name :=
+  c.entries.filter (·.2.size > 0) |>.map (·.1)
 
 /-- Loading a module's extension entries can run code the module's author
 wrote (an initializer, a parser, a macro). So the full environment is loaded
 only when every contributed module in sight adds entries to listed
-extensions alone, and initializers are never on the list. -/
-def loadable (allowed : Array Name) (mods : Array (Name × ModuleData)) : Option String :=
-  mods.findSome? fun (m, md) =>
-    if !projectRoots.contains m.getRoot then none
-    else (extensionsOf md).findSome? fun e =>
-      if e == `Lean.regularInitAttr || e == `Lean.builtinInitAttr || !allowed.contains e then
+extensions alone, and initializers are never on the list.
+
+Entries of `implemented_by` are a table of name pairs: reading them runs
+nothing, and the check made in the loaded environment (an equation between
+terms) does not consult the table. Whether a module may HAVE such entries is
+decided from the counts reported below, not here. -/
+def loadable (allowed : Array Name) (mods : Array (Name × Compiled)) : Option String :=
+  mods.findSome? fun (m, c) =>
+    (extensionsOf c).findSome? fun e =>
+      if e == `Lean.Compiler.implementedByAttr then none
+      else if e == `Lean.regularInitAttr || e == `Lean.builtinInitAttr || !allowed.contains e then
         some s!"not loaded: {m} adds to {e}"
       else none
 
@@ -153,10 +206,10 @@ unsafe def probeModule (allowed : Array Name) (mod : Name) : IO Json := do
   let sp ← searchPathRef.get
   let some path ← sp.findWithExt "olean" mod
     | return Json.mkObj [("module", toString mod), ("found", false)]
-  let (md, _) ← readModuleData path
+  let md ← readCompiled path
   let imports := md.imports.map (·.module)
-  -- The environment of the module's imports. Extensions are not loaded and
-  -- no initializer runs.
+  -- The environment of the module's imports, each with all its parts.
+  -- Extensions are not loaded and no initializer runs.
   let base ← importModules md.imports {} (trustLevel := 0)
   let mut consts : Std.HashMap Name ConstantInfo := {}
   for ci in md.constants do consts := consts.insert ci.name ci
@@ -178,13 +231,20 @@ unsafe def probeModule (allowed : Array Name) (mod : Name) : IO Json := do
   -- Compiler copies are judged in the module's full environment, which is
   -- only worth loading when the replay passed and there is a copy to judge.
   let mut twinWhy : Std.HashMap Name String := {}
+  for n in names do
+    if ctorIdxImplOk find n then twinWhy := twinWhy.insert n ""
   if replayErr.isNone && !twins.isEmpty then
-    match loadable allowed ((base.header.moduleNames.zip base.header.moduleData).push (mod, md)) with
+    let mut inSight : Array (Name × Compiled) := #[(mod, md)]
+    for m in base.header.moduleNames do
+      if projectRoots.contains m.getRoot then
+        if let some p ← sp.findWithExt "olean" m then inSight := inSight.push (m, ← readCompiled p)
+    match loadable allowed inSight with
     | some why => for t in twins do twinWhy := twinWhy.insert t why
     | none =>
       -- Each import switches initializer execution back off.
       enableInitializersExecution
-      let full ← importModules #[{ module := mod }] {} (trustLevel := 0) (loadExts := true)
+      let full ← importModules #[{ module := mod, importAll := true }] {} (trustLevel := 0)
+        (loadExts := true)
       for t in twins do
         twinWhy := twinWhy.insert t ((← twinOk full t).getD "")
   let decls := md.constants.map fun ci =>
@@ -195,11 +255,20 @@ unsafe def probeModule (allowed : Array Name) (mod : Name) : IO Json := do
     Json.mkObj <| [
       ("name", Json.str (toString ci.name)), ("kind", Json.str (kindOf ci)),
       ("unsafe", Json.bool (isUnsafeConst ci)), ("private", Json.bool (isPrivateName ci.name))] ++ twin
-  let exts := md.entries.filter (·.2.size > 0) |>.map fun (n, es) =>
-    Json.mkObj [("name", toString n), ("entries", es.size)]
+  -- The compiler's own pairs `T.ctorIdx ↦ T.ctorIdx._impl`, confirmed above,
+  -- are not counted as uses of `implemented_by`.
+  let count (n : Name) (es : Array EnvExtensionEntry) : Nat :=
+    if n == `Lean.Compiler.implementedByAttr then
+      let pairs : Array (Name × Name) := unsafeCast es
+      (pairs.filter fun (f, g) => !(g == f ++ `_impl && ctorIdxImplOk find g)).size
+    else es.size
+  let exts := md.entries.filterMap fun (n, es) =>
+    let k := count n es
+    if k == 0 then none else some (Json.mkObj [("name", toString n), ("entries", k)])
   return Json.mkObj [
     ("module", toString mod),
     ("found", true),
+    ("is_module", md.isModule),
     ("imports", Json.arr (imports.map (Json.str ∘ toString))),
     ("replay_ok", replayErr.isNone),
     ("declarations", Json.arr decls),

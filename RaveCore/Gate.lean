@@ -54,6 +54,9 @@ structure Decl where
 structure Probe where
   module : String
   found : Bool
+  /-- The file is in Lean's module system. Code is generated from such files
+  alone (§6.6). -/
+  isModule : Bool := true
   imports : List String
   /-- The kernel accepted the module's declarations on top of its imports. -/
   replayOk : Bool
@@ -174,7 +177,7 @@ inductive Code where
   -- scope
   | notMergeable | emptyPR | notAdded | fileMode | pathNotAllowed | wrongNumber | alreadyExists | mixedKind
   -- content
-  | buildFailed | buildTampered | strongRejected | probeMissing | kernelReplay | declaration | namespace_ | extension
+  | buildFailed | buildTampered | strongRejected | probeMissing | notModule | kernelReplay | declaration | namespace_ | extension
   | axioms | importNotAllowed | ifaceShape | termShape | unknownInterface | requiresBottom
   | setRefutation
   deriving Repr, BEq, DecidableEq
@@ -184,7 +187,7 @@ def Code.toString : Code → String
   | .pathNotAllowed => "path_not_allowed" | .wrongNumber => "wrong_number"
   | .alreadyExists => "already_exists" | .mixedKind => "mixed_kind"
   | .buildFailed => "build_failed" | .buildTampered => "build_tampered"
-  | .strongRejected => "strong_rejected" | .probeMissing => "probe_missing"
+  | .strongRejected => "strong_rejected" | .probeMissing => "probe_missing" | .notModule => "not_module"
   | .kernelReplay => "kernel_replay" | .declaration => "declaration"
   | .namespace_ => "namespace" | .extension => "extension" | .axioms => "axioms"
   | .importNotAllowed => "import_not_allowed" | .ifaceShape => "iface_shape"
@@ -265,21 +268,35 @@ def importAllowed (cfg : Config) (t : Target) (imp : String) : Bool :=
   else cfg.importRoots.contains r
 
 def unsafeRec : String := "._unsafe_rec"
+def ctorIdxImpl : String := ".ctorIdx._impl"
 
-/-- `d` is `f._unsafe_rec` for a safe definition `f` of the same module, the
-copy Lean's compiler makes of every recursive function, and the probe had the
-kernel confirm that `f` satisfies the copy's equation. Nothing else unsafe is
-accepted. -/
+/-- `name` is `stem ++ suffix`; the stem. -/
+def stemOf (suffix name : String) : Option String :=
+  let n := name.toList
+  let k := n.length - suffix.length
+  if n.length > suffix.length && n.drop k == suffix.toList then some (String.ofList (n.take k)) else none
+
+/-- The two unsafe declarations Lean's compiler makes for itself, which the
+probe confirms against the declaration they stand for. `f._unsafe_rec`, for
+a safe definition `f` of the same module: the copy made of every recursive
+function, confirmed by having the kernel check that `f` satisfies the copy's
+equation. `T.ctorIdx._impl`, for an inductive type `T` of the same module:
+confirmed to read the constructor's index off the object. Nothing else
+unsafe is accepted. -/
 def compilerTwin (p : Probe) (d : Decl) : Bool :=
-  let n := d.name.toList
-  let k := n.length - unsafeRec.length
-  d.twinOk && d.kind == "def" && n.drop k == unsafeRec.toList &&
-    p.decls.any fun f => f.name.toList == n.take k && f.kind == "def" && !f.isUnsafe
+  d.twinOk && d.kind == "def" &&
+    ((match stemOf unsafeRec d.name with
+      | some f => p.decls.any fun g => g.name == f && g.kind == "def" && !g.isUnsafe
+      | none => false) ||
+     (match stemOf ctorIdxImpl d.name with
+      | some t => p.decls.any fun g => g.name == t && g.kind == "inductive" && !g.isUnsafe
+      | none => false))
 
-def checkModule (inp : GateInput) (t : Target) : Except Refusal Probe := do
-  let mod := t.module
-  let some p := inp.probes.find? (·.module == mod) | throw ⟨.probeMissing, mod⟩
+/-- The rules of §4.5 on one compiled module. -/
+def fileRules (cfg : Config) (mod : String) (importOk : String → Bool) (p : Probe) :
+    Except Refusal Unit := do
   if !p.found then throw ⟨.probeMissing, mod⟩
+  if !p.isModule then throw ⟨.notModule, mod⟩
   if !p.replayOk then throw ⟨.kernelReplay, mod⟩
   for d in p.decls do
     if d.kind == "axiom" || d.kind == "opaque" || d.kind == "quot" then
@@ -289,11 +306,16 @@ def checkModule (inp : GateInput) (t : Target) : Except Refusal Probe := do
       if !hasPrefix s!"_private.{mod}.0." d.name then throw ⟨.namespace_, d.name⟩
     else if !inNamespace mod d.name then throw ⟨.namespace_, d.name⟩
   for e in p.extensions do
-    if !inp.config.extensions.contains e then throw ⟨.extension, e⟩
+    if !cfg.extensions.contains e then throw ⟨.extension, e⟩
   for a in p.axioms do
-    if !inp.config.axioms.contains a then throw ⟨.axioms, a⟩
+    if !cfg.axioms.contains a then throw ⟨.axioms, a⟩
   for i in p.imports do
-    if !importAllowed inp.config t i then throw ⟨.importNotAllowed, i⟩
+    if !importOk i then throw ⟨.importNotAllowed, i⟩
+
+def checkModule (inp : GateInput) (t : Target) : Except Refusal Probe := do
+  let mod := t.module
+  let some p := inp.probes.find? (·.module == mod) | throw ⟨.probeMissing, mod⟩
+  fileRules inp.config mod (importAllowed inp.config t) p
   return p
 
 def checkIface (p : Probe) : Except Refusal Unit := do
@@ -360,17 +382,38 @@ def excisePaths (files : List String) (ids : List Nat) : List String :=
 
 /-! ## The link file -/
 
-/-- The link file, checked on one fresh build of everything it imports:
-every project module it reaches through imports is there and replays
-through the kernel, and the link's `term` has the root as its type and uses only the allowed axioms. -/
+def moduleTarget (module : String) : Option Target :=
+  parseTarget (String.ofList (module.toList.map fun c => if c == '.' then '/' else c) ++ ".lean")
+
+def contributedRoots : List String := ["Iface", "Lib", "Contrib"]
+
+/-- What a file the bot writes under `Link/` may import. -/
+def linkImportAllowed (cfg : Config) (imp : String) : Bool :=
+  let r := rootOf imp
+  r == "Spec" || r == "Contrib" || r == "Link" || cfg.importRoots.contains r
+
+/-- The link, checked on one fresh build of everything it imports. Every
+project module it reaches through imports is there. Every one of them that
+was contributed, and every file under `Link/`, meets the file rules again on
+this build: the gate applied them to another build, and it is this build's
+compiled modules that the checks below and code generation read. The
+specification's modules are not judged here; the shell reports separately
+that the rest of the build left them as they were (§5.5). Then the link's
+`term` has the root as its type. -/
 def checkLink (cfg : Config) (root : Iface) (module : String) (probes : List Probe) :
     Except Refusal Unit := do
   for p in probes do
     if !p.found then throw ⟨.probeMissing, p.module⟩
     if !p.replayOk then throw ⟨.kernelReplay, p.module⟩
+    let r := rootOf p.module
+    if contributedRoots.contains r then
+      let some t := moduleTarget p.module | throw ⟨.pathNotAllowed, p.module⟩
+      fileRules cfg p.module (importAllowed cfg t) p
+    else if r == "Link" then
+      fileRules cfg p.module (linkImportAllowed cfg) p
     for i in p.imports do
       let r := rootOf i
-      if (r == "Spec" || r == "Iface" || r == "Lib" || r == "Contrib") &&
+      if (r == "Spec" || r == "Link" || contributedRoots.contains r) &&
           !probes.any (·.module == i) then throw ⟨.probeMissing, i⟩
   let some p := probes.find? (·.module == module) | throw ⟨.probeMissing, module⟩
   let some c := p.term | throw ⟨.termShape, s!"{module}.term is missing"⟩

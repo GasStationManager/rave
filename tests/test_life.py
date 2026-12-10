@@ -2,6 +2,7 @@
 
 import json
 import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,7 +22,7 @@ class Life(ProjectCase):
         hub, bot = self.hub, self.bot
 
         s = bot.status()
-        self.assertEqual(s["open"], ["Spec.PayAll", "Spec.MaxSpec", "Spec.Pos"])
+        self.assertEqual(s["open"], ["Spec.PayAll", "Spec.MaxSpec", "Spec.Pos", "Spec.Report"])
         self.assertEqual(s["witnesses"], [])
 
         # P1: a plan for PayAll, with the interface it introduces.
@@ -58,7 +59,7 @@ class Life(ProjectCase):
         self.merge("erin", lambda n: {f"Lib/P{n}/Benign.lean": benign(n)})
         s = bot.status()
         self.assertEqual(sorted(s["solved_roots"]), ["Spec.MaxSpec", "Spec.PayAll"])
-        self.assertEqual(s["open"], ["Spec.Pos"])
+        self.assertEqual(s["open"], ["Spec.Pos", "Spec.Report"])
         by_id = {c["id"]: c for c in s["contributions"]}
         self.assertEqual(by_id[p6]["imports"], [p3])
 
@@ -111,6 +112,16 @@ class Life(ProjectCase):
                     Path(tmp), 900)
                 self.assertEqual(rc, 0, out)
                 self.assertIn("Your solution is okay!", out)
+
+        # The link came with a program, generated from the checked terms.
+        program = link["program"]
+        self.assertTrue(program["ok"], program)
+        for args, expect in ((["3", "4"], (0, "ok 3\n")), (["3", "4", "5"], (1, "err insufficient funds 3\n"))):
+            r = subprocess.run([program["path"], *args], capture_output=True, text=True, timeout=60)
+            self.assertEqual((r.returncode, r.stdout), expect)
+        if STRONG:
+            record = json.loads(hub.read(self.main(), "verified/R1.json"))
+            self.assertEqual(record["program"]["sha256"], program["sha256"])
 
         # The linked root runs, and does what its specification says.
         with tempfile.TemporaryDirectory() as tmp:

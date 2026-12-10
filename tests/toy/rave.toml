@@ -1,5 +1,16 @@
 backend = "lean"
-roots = ["Spec.PayAll", "Spec.MaxSpec", "Spec.Pos"]
+roots = ["Spec.PayAll", "Spec.MaxSpec", "Spec.Pos", "Spec.Report"]
+
+# A root's program: `run root` is its `main`.
+[[program]]
+root = "Spec.PayAll"
+module = "Spec.PayAllMain"
+run = "Spec.PayAllMain.run"
+
+[[program]]
+root = "Spec.Report"
+module = "Spec.ReportMain"
+run = "Spec.ReportMain.run"
 
 [gate]
 strong = "final"

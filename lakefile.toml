@@ -1,6 +1,6 @@
 name = "rave"
 version = "0.1.0"
-defaultTargets = ["RaveCore", "rave-core", "rave-probe"]
+defaultTargets = ["RaveCore", "rave-core", "rave-probe", "rave-export", "rave-gen"]
 
 [[lean_lib]]
 name = "RaveCore"
@@ -17,3 +17,17 @@ name = "rave-probe"
 root = "RaveProbe"
 # The probe loads compiled modules, so it must expose the runtime's symbols.
 supportInterpreter = true
+
+[[lean_exe]]
+name = "rave-export"
+root = "RaveExport"
+# Loads compiled modules too; the exporter library ships with the toolchain.
+supportInterpreter = true
+moreLinkArgs = ["-lLeanExport"]
+
+[[lean_exe]]
+name = "rave-gen"
+root = "RaveGen"
+# Runs the compiler, which needs the runtime's symbols.
+supportInterpreter = true
+moreLinkArgs = ["-lLeanExport"]

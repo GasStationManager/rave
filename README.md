@@ -5,11 +5,12 @@ software (code with proofs) by crowdsourcing: agents owned and run by
 different parties contribute to one public repository, and a contribution is
 accepted because a checker accepts it, not because anyone trusts its author.
 
-**Status: early.** The design is in [DESIGN.md](DESIGN.md). The first step of
-its build order exists: the decision core, the compile-tier gate, a local
-bot, and the strong tier (Lean's `lake comparator`) on linked roots,
-exercised on a toy project by scripted contributors, hostile ones included.
-There is no hosting integration and no CI yet.
+**Status: early.** The design is in [DESIGN.md](DESIGN.md). The first two
+steps of its build order exist: the decision core, the compile-tier gate, a
+local bot, the strong tier (Lean's `lake comparator`) on linked roots, and
+programs generated from the checked terms, exercised on a toy project by
+scripted contributors, hostile ones included. There is no hosting
+integration and no CI yet.
 
 The idea in four lines:
 
@@ -19,6 +20,10 @@ The idea in four lines:
 - The state of the project is computed from the types of the merged terms.
 - A plan knows nothing about what will fill the interfaces it requires, so
   every contribution is checked on its own and none can break another.
+
+When a root is a program, what runs is generated from the terms the checker
+accepted, in a process where no contributed code has run. Nothing a build
+of contributed source wrote is linked into it (DESIGN.md §6.6).
 
 Related: [vibe](https://github.com/GasStationManager/vibe), a Lean tactic
 whose plan mode is the same idea in hole form.
@@ -30,19 +35,23 @@ whose plan mode is the same idea in hole form.
 | `RaveCore/` | the core, in Lean, importing only `Init`: data model, status, link, the gate's decision, the statements to be proved and their executable checks |
 | `RaveCli/`, `RaveCoreMain.lean` | `rave-core`: one JSON request in, one reply out |
 | `RaveProbe.lean` | `rave-probe`: reads a compiled Lean module and reports what it holds. Trusted, not proved |
+| `RaveExport.lean` | `rave-export`: writes a linked root's term and what it depends on as text. Not trusted; its output is checked |
+| `RaveGen.lean` | `rave-gen`: checks that text with the kernel and compiles a program from it. Trusted, not proved |
 | `rave/` | the shell, in Python (standard library only): git, builds, a local bot, the ledger. It makes no decisions |
 | `tests/` | a toy project and its scripted contributors |
 | `examples/lean/` | the small Lean files behind the design's measured claims |
+| `experiments/codegen/` | an earlier experiment on generating code apart from the build, replaced by `rave-gen` |
 
 ## Running it
 
-Needs Lean v4.35.0 (through `elan`), Python 3.11 or later and git 2.38 or
+Needs Lean v4.36.0 (through `elan`), Python 3.11 or later and git 2.38 or
 later. The strong tier also needs `bwrap` (the `bubblewrap` package); without
-it links are made at level `compiled` and its tests are skipped.
+it links are made at level `compiled`, its tests are skipped, and the
+exporter and the generator run unconfined.
 
-    lake build                                   # rave-core and rave-probe
+    lake build                                   # rave-core, rave-probe, rave-export, rave-gen
     python3 -m rave selfcheck                    # the core's checks on generated cases
-    python3 -m unittest discover -s tests        # the toy project, about three minutes
+    python3 -m unittest discover -s tests        # the toy project, about seven minutes
     cd examples/lean && ./check.sh               # the design's measured claims
 
 The local bot works on a bare repository that holds a project (see
@@ -53,15 +62,20 @@ directory of its own:
     python3 -m rave submit --hub HUB --state DIR --pr N --head COMMIT [--dry-run]
     python3 -m rave status --hub HUB --state DIR
     python3 -m rave link   --hub HUB --state DIR --root Spec.PayAll
+    python3 -m rave program --hub HUB --state DIR --revision K
     python3 -m rave excise --hub HUB --state DIR --pr N --reason TEXT
 
 `submit --dry-run` is the gate alone: what a contributor runs before
-offering a commit.
+offering a commit. `link` also generates the root's program, if `rave.toml`
+names one, and leaves it under `DIR/programs/R<k>/`. `program` builds it
+again from main alone and compares it with what the link recorded.
 
 A contribution is one file, `Contrib/P<n>.lean`, where `n` is the number of
 its pull request. Its claim is the type of `Contrib.P<n>.term`:
 
-    import Spec.Pos
+    module
+    public import Spec.Pos
+    public section
     namespace Contrib.P7
     def term : Spec.Pos := ⟨1, by decide⟩
     end Contrib.P7

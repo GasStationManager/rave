@@ -1,5 +1,11 @@
 # Experiment: build the program from the checked modules alone
 
+**Superseded.** What was built instead is `rave-gen` (`RaveGen.lean`,
+DESIGN.md §6.6): it generates a program from a text export of the checked
+terms, not from compiled modules, and takes no attribute or compiler table
+from a contributor at all. This directory is kept as the record of the
+experiment; its question is no longer open.
+
 Question (DESIGN.md §12 item 6): can the program for a root be produced in a
 process that runs no contributor code and reads nothing a contributor's build
 wrote except the compiled modules the kernel check also reads?

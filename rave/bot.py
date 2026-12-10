@@ -189,10 +189,13 @@ class Bot:
 
     def link(self, root: str, level: str = "compiled", selection: list | None = None) -> dict:
         """Assemble `root`, check the result on a build made from nothing,
-        have the strong tier judge it, and commit the link with its
-        challenge and, if the strong tier accepted it, its records."""
+        write the root term out as text, have the strong tier judge that
+        text, and commit the link with its challenge and, if the strong tier
+        accepted it, its records. If the project names a program for the
+        root, build it from the same text."""
         c = self.contributions()
         main, files = c["main"], c["files"]
+        entry = next((p for p in self.hub.config(main).get("program", []) if p["root"] == root), None)
         revision = 1 + sum(1 for f in files if f.startswith("Link/R") and f.endswith(".lean"))
         request = {"op": "link", "contributions": c["contributions"], "root": root,
                    "level": level, "revision": revision, "base_files": files,
@@ -208,7 +211,9 @@ class Bot:
                  plan["comparator_path"]: json.dumps(plan["comparator"], indent=2) + "\n"}
         paranoid = bool(c["config"].get("paranoid", True))
         strong = {"ran": False, "accepted": None, "paranoid": paranoid, "log_tail": ""}
-        dir = shell.fresh_dir(self.work)
+        program = None
+        dir, out, tdir = (shell.fresh_dir(self.work) for _ in range(3))
+        term = f"{plan['module']}.term"
         try:
             self.hub.export(main, dir)
             for path, text in added.items():
@@ -223,22 +228,41 @@ class Bot:
                 todo = sorted({i for p in new for i in p.get("imports", [])
                                if i.split(".")[0] in shell.MODULE_DIRS} - seen)
             if ok:
-                accepted, out = shell.strong_check(dir, plan["comparator_path"], paranoid)
-                strong.update(ran=accepted is not None, accepted=accepted, log_tail=out[-1500:])
+                exported, elog = shell.export_root(dir, plan["module"], term, out, self.build_timeout)
+                if not exported:
+                    raise ShellError(f"the link could not be exported:\n{elog[-2000:]}")
+                # From here on nothing is read from the build: the judge and
+                # the generator work in a tree that holds the specification
+                # alone, and the contributed terms reach them as text.
+                self._trusted(main, files, tdir)
+                for path in (plan["challenge_path"], plan["comparator_path"]):
+                    (tdir / path).parent.mkdir(parents=True, exist_ok=True)
+                    (tdir / path).write_text(added[path])
+                accepted, slog = shell.strong_check(tdir, plan["comparator_path"], paranoid,
+                                                    export=out / "main.export")
+                strong.update(ran=accepted is not None, accepted=accepted, log_tail=slog[-1500:])
                 check = core({"op": "check_link", "config": c["config"], "root": root,
                               "revision": revision, "module": plan["module"], "probes": probes,
                               "bindings": plan["bindings"], "strong": accepted})
             else:
                 check = {"ok": False, "code": "build_failed", "detail": log[-2000:]}
+            if check["ok"] and entry:
+                imports = sorted({i for p in probes for i in p.get("imports", [])
+                                  if i.split(".")[0] not in shell.CONTRIBUTED} | {entry["module"]})
+                program = self._program(out, tdir, imports, term, root, entry["run"], revision)
         finally:
-            shell.remove(dir)
+            for d in (dir, out, tdir):
+                shell.remove(d)
         result = {"root": root, "base": main, "revision": revision, "path": plan["path"],
-                  "bindings": plan["bindings"], "strong": strong, **check}
+                  "bindings": plan["bindings"], "strong": strong, "program": program, **check}
         if check["ok"]:
             record = {"root": root, "revision": revision, "bindings": plan["bindings"],
                       "commit": main, "toolchain": shell.toolchain(),
                       "checker": "lake comparator" + (" --paranoid" if paranoid else ""),
                       "config": plan["comparator_path"]}
+            if program and program["ok"]:
+                record["program"] = {k: program[k] for k in
+                                     ("sha256", "c_sha256", "export_sha256", "run", "imports", "generator")}
             for path in check["records"]:
                 added[path] = json.dumps(
                     record if path == f"verified/R{revision}.json" else {"covered_by": f"R{revision}"},
@@ -250,6 +274,63 @@ class Bot:
             result["commit"] = commit
         self.record("link", **result)
         return {**result, "text": plan["text"]}
+
+    # ---- programs -------------------------------------------------------
+
+    def _trusted(self, main: str, files: list[str], tdir: Path) -> None:
+        """Fill `tdir` with the part of main no contributor wrote."""
+        self.hub.export(main, tdir, [f for f in files if f.split("/")[0] == "Spec"
+                                     or f in shell.TRUSTED_FILES])
+
+    def _program(self, out: Path, tdir: Path, imports: list[str],
+                 term: str, root: str, run: str, revision: int) -> dict:
+        """The program of a link whose export is in `out`, built in the
+        trusted tree `tdir`."""
+        program = shell.generate(tdir, out, imports, term, root, run,
+                                 f"RaveProgram.R{revision}", self.build_timeout)
+        if program["ok"]:
+            keep = self.state / "programs" / f"R{revision}"
+            shell.remove(keep)
+            keep.mkdir(parents=True)
+            for name in ("program", "program.c", "report.json", "hints.json"):
+                shutil.move(out / name, keep / name)
+            program.update(imports=imports, path=str(keep / "program"))
+        return program
+
+    def program(self, revision: int) -> dict:
+        """Build the program of link `revision` again, from `main` alone, and
+        compare it with what the link recorded."""
+        main = self.hub.rev(self.main)
+        files = self.hub.files(main)
+        path = f"verified/R{revision}.json"
+        if path in files:
+            record = json.loads(self.hub.read(main, path))
+        else:
+            record = next((e for e in reversed(self.ledger()) if e["event"] == "link"
+                           and e.get("revision") == revision and e.get("ok")), {})
+        recorded = record.get("program")
+        if f"Link/R{revision}.lean" not in files or not recorded or not recorded.get("run"):
+            return {"ok": False, "reason": f"no program is recorded for link R{revision}"}
+        module = f"Link.R{revision}"
+        dir, out, tdir = (shell.fresh_dir(self.work) for _ in range(3))
+        try:
+            self.hub.export(main, dir)
+            ok, log = shell.build(dir, [module], self.build_timeout)
+            if not ok:
+                return {"ok": False, "reason": "the link does not build", "detail": log[-2000:]}
+            ok, log = shell.export_root(dir, module, f"{module}.term", out, self.build_timeout)
+            if not ok:
+                return {"ok": False, "reason": "the link could not be exported", "detail": log[-2000:]}
+            self._trusted(main, files, tdir)
+            program = self._program(out, tdir, recorded["imports"], f"{module}.term",
+                                    record["root"], recorded["run"], revision)
+        finally:
+            for d in (dir, out, tdir):
+                shell.remove(d)
+        if program["ok"]:
+            program["same"] = {k: program[k] == recorded.get(k)
+                               for k in ("export_sha256", "c_sha256", "sha256")}
+        return program
 
     # ---- excision -------------------------------------------------------
 

@@ -1,9 +1,11 @@
 # rave: design
 
-**Status: design only. Nothing here is built.** The Lean claims in §4 were
-compiled on Lean v4.35.0; the files are in `examples/lean/` and
-`examples/lean/check.sh` runs them. Everything else is a proposal. §12 lists
-what is undecided and §11 what is untested.
+**Status: the first two steps of the build order (§14) exist** and run on a
+toy project: the core, the gate, a local bot, the strong tier on linked
+roots, and programs generated from the checked terms (§6.6). The rest is a
+proposal. The Lean claims in §4 are compiled on Lean v4.36.0; the files are
+in `examples/lean/` and `examples/lean/check.sh` runs them. §11 lists what
+was measured and what is untested, §12 what is undecided.
 
 ## 1. Goal
 
@@ -222,12 +224,14 @@ parameter (§8.3).
 ### 4.4 Repository layout
 
 ```
-rave.toml                 project config: backend, roots, gate mode, policies
-Spec/                     root interfaces and their vocabulary (maintainers)
+rave.toml                 project config: backend, roots, programs, gate mode, policies
+Spec/                     root interfaces, their vocabulary, and the entry
+                          point of each root that is a program (maintainers)
 Iface/P<n>/<Name>.lean    contributed interfaces, one per file, immutable
 Lib/P<n>/<Name>.lean      shared definitions and lemmas, immutable (§5.4)
 Contrib/P<n>.lean         one contribution per file, immutable
-Link/R<k>.lean            bot only: an assembled root (§5.5)
+Link/R<k>.lean            bot only: an assembled root (§5.5), with its
+                          challenge C<k>.lean and judge configuration (§6.2)
 verified/                 bot only: verification records (§6.2)
 ```
 
@@ -270,14 +274,20 @@ probe, reads the `.olean` file and reports what it holds; the core decides.
 Nothing the file's author wrote runs in the probe, with one guarded exception
 (§6.6).
 
+Every file is a Lean module: it starts with `module`, and what other files
+may use is in a `public section` (with `@[expose]` if they need to unfold
+it). A file without the header is refused.
+
 For every new module:
 
 - **Kernel replay.** Its declarations are checked again by the kernel, on top
   of its imports. A compiled file can hold a theorem the kernel never saw
   (`debug.skipKernelTC`); replay refuses it.
 - **Declarations.** No `axiom`. No `opaque`, which rules out `partial`.
-  Nothing `unsafe`, except the copies the compiler makes of recursive
-  functions, each confirmed by the kernel (§6.6).
+  Nothing `unsafe`, except two things the compiler makes itself, each
+  confirmed: the copy of a recursive function (§6.6), and the function that
+  numbers a type's constructors (`T.ctorIdx._impl`), which must be the
+  compiler's own for a type the module declares.
 - **Namespace.** Every declaration of `Contrib/P<n>.lean` is inside
   `Contrib.P<n>`, of `Iface/P<n>/<Name>.lean` inside `Iface.P<n>.<Name>`, of
   `Lib/P<n>/<Name>.lean` inside `Lib.P<n>.<Name>`. A private name must carry
@@ -288,8 +298,10 @@ For every new module:
   and no contribution can add a name under the specification's namespace.
 - **Extensions.** A module may add entries only to listed environment
   extensions. The default list is what a corpus of ordinary definitions,
-  structures, derived instances, recursive functions and proofs touched: 44
-  extensions on Lean 4.35.0 (`tests/corpus/Benign.lean`). Notation, macros,
+  structures, derived instances, recursive functions and proofs touched: 45
+  extensions on Lean 4.36.0 (`tests/corpus/Benign.lean`). Among them are the
+  compiler's own tables: a compiled module carries code for its
+  definitions. Nothing relies on that code (§6.6). Notation, macros,
   syntax, elaborators, `implemented_by`, `extern`, `export`, `csimp`,
   `initialize` and exported aliases all add to extensions that are not
   listed, and are refused for that reason. So is `local notation`: it leaves
@@ -298,7 +310,7 @@ For every new module:
   and that module's term is still checked against a type fixed elsewhere.
 - **Axioms.** Everything the module declares depends only on the project's
   whitelist (default `propext`, `Classical.choice`, `Quot.sound`). `sorry` is
-  refused here. On Lean 4.35.0 each `native_decide` declares an axiom of its
+  refused here. On Lean 4.36.0 each `native_decide` declares an axiom of its
   own, so it is refused as a declaration.
 - **Imports**, by root. `Spec`, `Iface` and `Lib` are always allowed.
   `Contrib` is allowed only from a contribution: an interface or a library
@@ -312,7 +324,8 @@ arguments, and is a type.
 Two consequences were measured and are worth knowing before writing a
 contribution. `deriving Ord` on a recursive type is refused, because Lean
 generates a `partial` function for it. Every other derived instance tried
-(`Repr`, `DecidableEq`, `BEq`, `Hashable`, `Inhabited`) is accepted.
+(`Repr`, `DecidableEq`, `BEq`, `Hashable`, `Inhabited`, and `Ord` on a type
+that is not recursive) is accepted.
 
 ### 4.6 Imports between contributions
 
@@ -406,13 +419,40 @@ one definition per interface in dependency order, each applying a
 contribution's `term` to the definitions before it, and last a `term` of the
 root's type.
 
-The bot checks the link on a build made from nothing, not on its cached
-build of main: every project module the link reaches through imports is
-probed and replayed there, and the link's `term` must have the root as its
-type and depend only on whitelisted axioms. Then the strong tier judges it
-(§6.2). A link that passes the first check and fails the second is refused.
-Otherwise the link is committed with its challenge, and with verification
-records if the strong tier ran and accepted it.
+The bot checks the link in four steps, and what each step reads matters.
+
+1. **Build**, from nothing, not from its cached build of main. Every project
+   module the link reaches through imports is probed and replayed there.
+   This build runs contributed code, as every build of contributed source
+   does, so nothing it wrote is relied on after this step except through
+   the next one.
+2. **Export.** The link's `term` and everything it depends on are written
+   out as text, in the format of Lean's own exporter. The program that
+   writes it reads files the build wrote, so it runs confined (read-only
+   file system, no network) and its output is treated as untrusted text.
+3. **Judge.** The strong tier judges that text (§6.2), in a tree that holds
+   the specification and nothing contributed.
+4. **Decide.** The core checks the probes: `term` has the root as its type
+   and depends only on whitelisted axioms, and every module in reach keeps
+   the file rules.
+
+A link that passes step 4 and fails step 3 is refused. Otherwise the link is
+committed with its challenge, and with verification records if the strong
+tier ran and accepted it.
+
+If the project names a program for the root, it is generated from the same
+text, in the same tree as step 3 (§6.6):
+
+    [[program]]
+    root = "Spec.PayAll"
+    module = "Spec.PayAllMain"
+    run = "Spec.PayAllMain.run"
+
+`run` has type `Root → List String → IO UInt32` and is the maintainers'. The
+program's `main` is `run` applied to the link's `term`. The link's record
+carries digests of the program, of the C it was compiled from and of the
+text it was generated from. `rave program` builds it again from main alone
+and compares; on the toy project all three digests come out the same.
 
 ## 6. The gate
 
@@ -446,14 +486,14 @@ Passing gives evidence level `compiled`.
 
 An independent check that a constant has exactly the stated type and uses
 only whitelisted axioms, by Lean's own judge for untrusted code: `lake
-comparator`, which ships with the toolchain (checked on 4.35.0).
+comparator`, which ships with the toolchain (checked on 4.36.0).
 
 The bot writes a challenge file: the constant's name and type with `sorry`
 for a body, importing the specification and nothing contributed. Comparator
-builds challenge and solution inside a sandbox (`bwrap`, no network), exports
-both, and accepts only if the constant and everything its type depends on
-are the same in the two, the solution uses no axiom outside the list, and the
-kernel accepts the export. With `--paranoid` four more checkers bundled with
+builds the challenge inside a sandbox (`bwrap`, no network), exports it, and
+compares it with the solution's export. It accepts only if the constant and
+everything its type depends on are the same in the two, the solution uses no
+axiom outside the list, and the kernel accepts the export. With `--paranoid` four more checkers bundled with
 Lean must accept it too. The constant is named as a definition target
 (`definition_names`), so it need not be a proposition: a root that is a
 program with its proofs is judged as it stands.
@@ -464,7 +504,16 @@ stock Lean can run the judge again:
 
     lake comparator --config Link/R1.comparator.json --paranoid
 
-Comparator checks terms. It says nothing about compiled code (§6.6), and
+Run that way, Comparator builds the solution itself, beside the challenge.
+The bot does not: it hands Comparator the text of §5.5 step 2
+(`--solution-from-export`) in a tree where only the specification and the
+challenge exist. A build of contributed code can rewrite the compiled files
+of the specification next to it; in the bot's tree no such build has run.
+Measured: with the specification altered in the build tree only, a judge run
+there would see a consistent project, and the bot's judge rejects it.
+
+Comparator checks terms. It says nothing about compiled code; the program
+of a root is made from the text Comparator judged (§6.6). It says
 nothing about the file rules of §4.5 other than axioms; the probe is still
 needed for those. No other strong-tier tool is used: a separate kernel replay
 adds nothing to the probe's own and Comparator's.
@@ -486,8 +535,9 @@ of the strong tier is recorded in the repository, as a file the bot commits
 under `verified/`: `verified/R<k>.json` for a link, and `verified/P<n>.json`
 for each contribution the link uses. A record names:
 
-- what it covers: the contribution ids, and for a link the root and the
-  contribution chosen for each interface;
+- what it covers: the contribution ids, and for a link the root, the
+  contribution chosen for each interface, and the program's digests if the
+  root has one;
 - the commit it was run at;
 - the gate configuration: tools and their versions, the toolchain, the axiom
   whitelist.
@@ -518,10 +568,13 @@ Elaborating a Lean file runs arbitrary code. So:
 - `Spec/`, `rave.toml`, the build files and the workflows are protected by
   the scope rule (§6.1): a PR may only add files in three directories.
 
-The local bot of build-order step 1 has no sandbox. It runs a build in its
-own process group under a time limit, kills the group afterwards, and
-compares the compiled files of main before and after. That catches a build
-that rewrites main's compiled files; it does not confine one.
+The local bot of build-order step 1 has no sandbox for builds. It runs a
+build in its own process group under a time limit, kills the group
+afterwards, and compares the compiled files of main before and after. That
+catches a build that rewrites main's compiled files; it does not confine
+one. The two programs that read a build's output or the text made from it
+(the exporter and the generator, §6.6) do run confined when `bwrap` is
+installed: read-only file system but for their output directory, no network.
 
 ### 6.4 What the gate assumes about Git and GitHub
 
@@ -552,68 +605,138 @@ with incentives, later.
 ### 6.6 Compiled code
 
 The kernel checks terms. What runs is compiled code. For a root that is a
-program, the guarantee wanted is that the compiled program computes the
-checked term, and Lean offers several ways to make the two differ. A
-contributor is assumed to try them.
+program, the guarantee wanted is that the program computes the checked term.
+A contributor is assumed to try to make the two differ, and Lean offers
+several ways.
 
-`implemented_by`, `extern`, `export`, `csimp` and initializers are extension
-entries and are refused (§4.5). `partial` and `opaque` are refused as
-declarations.
-
-One way is not an attribute. For every recursive function `f`, Lean keeps an
-unsafe copy `f._unsafe_rec` whose body calls itself, and the compiler
-generates code from the copy, not from `f`. Every recursive function has
-one, so they cannot simply be refused. But a file can also declare such a
-constant by hand. Measured: with `def f (n : Nat) := n + 1` and a
-hand-written `unsafe def f._unsafe_rec (n : Nat) := 42`, in either order,
-the kernel proves `f 0 = 1` and `#eval f 0` prints `42`.
-
-So for each copy the probe has the kernel check a theorem: with `B` the
-copy's body, every `g._unsafe_rec` in it read as `g`, the statement
-`∀ xs, f xs = B xs` must be proved by the unfolding lemma Lean derives for
-`f`. If it holds, code generated from the copy computes `f` whenever it
-terminates. In the test corpus all eleven honest copies pass (structural,
-well-founded, mutual and local recursion, derived instances). The
-hand-written ones fail: Lean derives no unfolding lemma for a function that
-is not recursive, and a hand-written copy cannot be paired with one that is,
-because the names clash.
-
-To run this check the probe loads the module's extension data, and loading
-can run code the module's author wrote (an initializer, a parser). It does so
-only when every contributed module in sight adds entries to listed
-extensions alone, and initializers are never listed.
-
-Not covered:
-
+- **Attributes that name other code**: `implemented_by`, `extern`, `export`,
+  `csimp`. Measured: a function `double n := n + n` marked
+  `implemented_by` a function returning 666 is `42` at 21 to the kernel and
+  `666` when run.
+- **Functions whose term is a placeholder**: `partial`, `opaque`,
+  initializers. The kernel sees a constant of the right type and nothing
+  about what it runs.
+- **Recursive copies.** For a recursive function `f`, Lean keeps a copy
+  `f._unsafe_rec` whose body calls itself, and the compiler generates code
+  from the copy, not from `f`. A file can declare such a constant by hand.
+  Measured: with `def f (n : Nat) := n + 1` and a hand-written
+  `f._unsafe_rec` returning 42, the kernel proves `f 0 = 1` and `#eval f 0`
+  prints `42`.
 - **Code that runs during the build.** Building a file can run code its
-  author wrote, with the build's permissions. `#eval` is enough, and it needs
-  no import. So everything a build writes is what the contributor wanted it
-  to be: compiled modules, the code stored in them, generated C, object
-  files. Kernel replay and Comparator establish the terms again from those
-  files. Nothing establishes the compiled code again. Two measurements:
-  - With `Init` alone (`examples/lean/iotamper/`). A second file's `#eval`
-    rewrites the C file already generated for the first. The modules build,
-    the program is linked afterwards, and it prints `42` where the kernel
-    proves `1`. Both compiled modules are those of honest files. The import
-    rule does not prevent this, and neither does any check on the compiled
-    module.
-  - With Lean's API in reach (`examples/lean/TamperCompiled.lean`). A file
-    that imports `Lean`, directly or through a library that exports it
-    (Mathlib does), can replace what the compiler stored for a definition
-    from inside the elaborator, with no file access at all. `#eval f 0`
-    prints `42`, here and in every file that imports it. The probe sees an
-    honest module, and Comparator, which checks terms, would too. Kernel
-    replay does catch a forged theorem made the same way.
+  author wrote, with the build's permissions. `#eval` is enough, and it
+  needs no import. So everything a build writes is what the contributor
+  wanted it to be: compiled modules, the code stored in them, generated C,
+  object files. Measured twice: a later file's `#eval` rewrites the C file
+  already generated for an earlier, honest file (`examples/lean/iotamper/`),
+  and a file with Lean's API in reach replaces what the compiler stored for
+  a definition from inside the elaborator (`examples/lean/TamperCompiled.lean`).
+  In both, every compiled module is that of an honest file.
 
-  So today a linked root carries the kernel-level claim and no claim about
-  the program that runs. What would give one is open (§12 item 6).
-- **The compiler** and the overrides inside Lean's own library are trusted.
-- **Builds that differ.** Elaboration can behave differently from one run to
-  the next. The gate judges the build it ran, which is why a link is checked
-  on a build of its own (§5.5).
+The gate refuses the first three at merge (§4.5; for the copies, below). No
+check on a build's output can deal with the fourth. So the program of a root
+is not taken from any build. It is generated again from the terms.
 
-None of this affects the kernel-level claim, that `term` has its type and
-uses only whitelisted axioms.
+**How a program is made.** At link time (§5.5), from the text the judge was
+given:
+
+1. The generator starts in a tree that holds the specification and nothing
+   contributed. Its environment is the toolchain, the project's
+   dependencies and `Spec`, compiled there. No contributed file is read, and
+   no contributed code has run in that tree.
+2. It reads the text and adds every constant that is not already in its
+   environment, in dependency order, each through the kernel. It refuses an
+   axiom, anything `unsafe` or `partial`, and an opaque constant. A constant
+   that is already in its environment must be the same in the text; a
+   specification that was altered in the build is refused here.
+3. An inductive type is added through the kernel. Its helper definitions
+   (`casesOn`, `recOn`, `noConfusion`, `below`, `brecOn`, the constructor
+   index) are derived by Lean's own functions, which also tell the compiler
+   what they are, and each must equal what the text says.
+4. The root's term must have the root as its type, be one of the constants
+   just added, and depend only on whitelisted axioms.
+5. Every new definition is compiled by Lean's compiler, from its term. `main`
+   is added as `run` applied to the root's term and compiled. The result is
+   written as C.
+6. The C is compiled and linked with the toolchain's libraries and with the
+   object files of the specification's modules, built in the same tree.
+
+The text carries terms and nothing else. An attribute on a contributed
+declaration is not in it, so the compiler never learns of it: the function
+marked `implemented_by` above is compiled from its own body and prints `42`.
+The text itself comes from an untrusted build, and that is acceptable
+because every use of it goes through the kernel or through a comparison with
+something Lean derived. Changing the text gives another term, which is
+either refused or is itself a checked term of the root's type.
+
+**Recursive functions.** The term of a recursive function is built from a
+recursor or from well-founded recursion, and the compiler cannot generate
+usable code from that. It needs the copy. The generator takes the copies
+from the export, as a second file, and uses one only after the kernel has
+accepted a theorem about it: with `B` the copy's body and every
+`g._unsafe_rec` in it read as `g`, the statement `∀ xs, f xs = B xs`, proved
+by the unfolding lemma Lean derived for `f`. The lemma is in the text and is
+checked like any other theorem. So code generated from the copy returns
+`f`'s value whenever it returns. It may fail to return where `f` is defined:
+the check does not show termination. For Lean's own copies the recursion is
+the one whose termination Lean proved when it accepted `f`.
+
+In the test corpus all 18 honest copies pass (structural, well-founded,
+mutual and local recursion, nested types, derived instances). A hand-written
+copy for a function that is not recursive is refused: there is no unfolding
+lemma to prove its equation.
+
+The same check runs earlier, in the probe at merge, so that a forged copy is
+refused when it is offered and not when someone links. To run it the probe
+loads the module's extension data, and loading can run code the module's
+author wrote (an initializer, a parser). It does so only when every
+contributed module in sight adds entries to listed extensions alone, and
+initializers are never listed.
+
+**Case splits.** A `match` that names some constructors and has a default is
+compiled through a helper definition that the compiler must be told about.
+The export names each with its type and constructors; the generator builds
+the helper again with Lean's own function and uses the hint only if the two
+are equal.
+
+**What the program is and is not.**
+
+- A contributed `partial` function, initializer or opaque constant that the
+  root's term reaches means no program. One it does not reach is not in the
+  text and does not matter.
+- `implemented_by`, `extern` and `csimp` on contributed code have no effect.
+  The gate refuses them anyway (§4.5), so that an ordinary build of main
+  behaves like the program.
+- `@[inline]`, `@[specialize]` and instance attributes on contributed code
+  are also absent. That changes speed, not results.
+- A definition the compiler cannot compile (it uses a non-computable
+  constant) is skipped and listed in the program's report. If `main` needs
+  one, there is no program.
+- Trusted, besides the kernel: the generator, Lean's compiler and runtime,
+  the C compiler and linker, and the compiled code and attributes of the
+  toolchain, the project's dependencies and `Spec`. A dependency is trusted
+  as a whole, including its `implemented_by` and `extern` declarations.
+- Not trusted: the build, the exporter, the text, the hints.
+
+Measured (`tests/test_program.py`):
+
+- A program with 197 added definitions, 112 of them compiled and 18
+  recursive copies, covering structures, inductive types of several kinds,
+  derived instances, the three kinds of recursion, `Except`, `StateM`,
+  `ExceptT`, type classes, arrays, `Std.HashMap`, strings and numbers,
+  prints the same 30 lines as an ordinary build of the same link.
+- For the `PayAll` root the program is 14 definitions, 8 compiled. It runs
+  and does what the specification says on both a paying and a failing input.
+- `implemented_by` naming other code: the ordinary build prints the lie, the
+  program the truth, and the judge accepts the terms. `extern` naming
+  another C function has no effect on the program either.
+- A later file that rewrites the C generated for an earlier one during the
+  build: the ordinary program prints the wrong value, the generated one the
+  right value.
+- A forged recursive copy, a `partial` function, a false hint about a copy's
+  lemma, a false hint about a case split, a truncated export: no program.
+- An initializer the root does not reach: a program, without it.
+- The specification altered in the build tree: no program, and the judge
+  rejects.
 
 ## 7. What the checker does not settle
 
@@ -739,14 +862,14 @@ a sketch; nothing was run.
 
 ## 11. Measured and not measured
 
-Compiled on Lean v4.35.0 (`examples/lean/check.sh`, 9 checks): the three rows
+Compiled on Lean v4.36.0 (`examples/lean/check.sh`, 12 checks): the three rows
 of the table in §4.2; the `vcgen` example ported from `vibe` in bundle form,
 its plan and link on the standard three axioms and its two runs; one level of
 `@[specialize]`; the name clash between two bare contributions and its
 absence under the namespace rule (`examples/lean/clash/`).
 
-Build-order steps 1 and 2 (§14), on Lean v4.35.0, a toy project with three
-roots (`tests/`, 14 tests, about three minutes):
+Build-order steps 1 and 2 (§14), on Lean v4.36.0, a toy project with four
+roots (`tests/`, 21 tests, about seven minutes):
 
 - The core's checks (§13.3) on 3,000 generated projects and 6,000 generated
   PRs, with no failure, and with a count of how often each property's
@@ -762,13 +885,13 @@ roots (`tests/`, 14 tests, about three minutes):
   with it; a new fill and a new link. Manifests recorded in the ledger equal
   those read back from main alone.
 - A refuted interface and the plan it kills.
-- 24 PRs refused on scope before any build, and 41 refused on what the
+- 24 PRs refused on scope before any build, and 42 refused on what the
   compiled file holds, each with the expected refusal: `sorry`, an axiom,
   `native_decide`, `partial`, `unsafe`, hand-written compiler copies,
   `implemented_by`, `extern`, `export`, `csimp`, `initialize`, notation,
   macros, names outside the namespace, a theorem forged with the kernel
-  switched off, a build that overwrites a compiled spec file, wrong type
-  shapes, and wrong interface files among them.
+  switched off, a build that overwrites a compiled spec file, a file that
+  is not a module, wrong type shapes, and wrong interface files among them.
 - Main moving between check and merge (checked again, then merged), a push
   after the check (not merged), a PR from an old main.
 
@@ -780,21 +903,28 @@ roots (`tests/`, 14 tests, about three minutes):
   level `verified` and the rest are not; the judge run again on a plain
   export of main accepts; the link's text is reproduced from the ledger's
   record of it; an excision removes the records it must.
-- Three ways to make compiled code differ from the checked definition
-  (`examples/lean/UnsafeTwin.lean`, `TamperCompiled.lean`, `iotamper/`): the
-  first is refused by the gate; the second only by the import policy; the
-  third, which needs no import, by nothing yet (§6.6). The third was run on
-  a plain Lake project in the gate's order (modules, then program), not
-  against the bot.
-- Building a program from compiled modules alone with Lean's separate code
-  generator, on 4.36.0 (`experiments/codegen/run.sh`; results in §12
-  item 6). Not part of the gate.
+- Programs generated from the checked terms, and the attempts to make one
+  differ from its term (§6.6, which lists them).
+- A link's program built again from main alone: the text, the C and the
+  executable have the recorded digests.
+- The judge run in a tree without contributed code, on the exported text
+  (§6.2).
+- Three ways to make compiled code differ from the checked definition, on
+  plain Lean files outside the gate (`examples/lean/UnsafeTwin.lean`,
+  `TamperCompiled.lean`, `iotamper/`). These are what §6.6 answers.
+- An earlier experiment with Lean's separate code generator
+  (`experiments/codegen/`), which the generator of §6.6 replaced.
 
 Not tested: a real hosting service or CI; a sandbox for the gate's own build
 (Comparator brings its own); the strong tier per PR; interface tests; claims;
 nested plans (a plan applied to a plan) for specialization; frame conditions
 across an abstract callee; exception-heavy monad stacks in bundle form; a
-project with dependencies beyond `Std`. The alarm is exercised only on generated data: producing it
+project with dependencies beyond `Std`, and so a program linked with a
+dependency's object files (the lookup is written and has never run); a
+program of realistic size (the largest generated has 197 definitions; time
+and memory for the text of a root that reaches much of Mathlib are unknown);
+how fast generated programs are without the contributed inlining and
+specialization attributes. The alarm is exercised only on generated data: producing it
 for real needs an inconsistency.
 
 ## 12. Open questions
@@ -811,64 +941,32 @@ Each has a proposed default for version 1.
 4. Abuse limits. Default: a first-time account's PR needs a maintainer's
    approval before CI runs, and open PRs per account are capped.
 5. Where the bot's storage for the ledger is (§9).
-6. The execution guarantee (§6.6): that the program run for a root computes
-   the checked term. Comparator's method for terms is to treat everything a
-   build wrote as untrusted and check the terms again in a process the
-   contributor's code never ran in. The same is needed for code, and there
-   are two ways to get it.
-   - **Generate the code again from the checked terms**, in a process that
-     runs no contributor code and reads nothing a contributor wrote except
-     the compiled modules. Places no limit on what contribution files import
-     or do. Explored first.
-
-     Lean ships a tool of this shape, `leanir`: code generation as a separate
-     process that reads a compiled module and compiles its definitions from
-     their terms. Its stated purpose is build speed, not trust: to make code
-     generation a build step of its own, so that it does not hold up files
-     that import the module and can be skipped when not needed. It is
-     experimental (option `compiler.postponeCompile`, described as internal,
-     off by default through 4.37.0-rc2; files must use the module system).
-
-     Measured on 4.36.0 (`experiments/codegen/`): a program is built and
-     linked from the `.olean` files alone, in an empty directory, and
-     computes the right values for honest code using recursion of each kind,
-     `Except`, loops, type classes and `StateM`. In this mode a compiled
-     module carries no compiled code at all, so code forged through the
-     compiler's table is not there to be read. Of five forgeries tried, the
-     three the generator honours are a `csimp` entry, `implemented_by` and a
-     hand-written compiler copy, which the rules of §4.5 and §6.6 are meant
-     to refuse. The stock tool fails on most code that calls the core
-     library (3 of 19 common operations compile); the toolchain's own source
-     for it with two lines changed compiles all 19.
-
-     Still to do: move the gate to 4.36 and the module system (the probe
-     must read a module's three parts, and the extension list must be
-     measured again); go through the extension entries the generator reads
-     and, for each, derive it again, check it against the terms, or refuse
-     it; decide whether to carry the changed generator or wait for upstream.
-   - **Build the code from source in a build that cannot be interfered
-     with.** A file limited to `Init` and `Std` cannot name Lean's API
-     (measured: none of the 1147 modules they import is under `Lean`), so
-     its author's code runs during the build only through a few commands
-     (`#eval` and its relatives, initializers). A trusted front end that
-     refuses those commands before running anything gives an honest build.
-     The refusal has to come before execution; a check on the compiled
-     module is too late. For a project that needs Mathlib this forces a
-     split: code in restricted files, proofs about it in files that may
-     import anything and whose compiled code is never linked. An interface
-     becomes a carrier type and a predicate on it, the form Comparator takes
-     natively. Cost: code cannot compute with Mathlib's own types, and every
-     contribution is two files.
-
-   Until one is built, a project can restrict itself to roots that are
-   propositions, for which the kernel-level claim is the whole claim.
+6. Termination of generated programs. The check on a recursive copy shows
+   that the program returns the right value when it returns (§6.6). A
+   forged copy that satisfies its equation and loops is not excluded.
+   Default: accept this; a root's executable tests (§7) run the program.
+7. Whether files must be Lean modules (§4.5). The rule came with the move
+   to Lean 4.36, on the way to an earlier plan for §6.6 that needed it. The
+   generator as built does not. Keeping it costs contributors a header and
+   two keywords; dropping it means measuring the probe and the extension
+   list again on plain files. Default: keep for now.
+8. Performance attributes on contributed code (`@[inline]`,
+   `@[specialize]`, instance priorities) do not reach the generated program
+   (§6.6). Carrying them over would mean deciding, for each, that it cannot
+   change results. Default: leave them out until a program is too slow.
 
 Decided: contribution files may import each other (§4.6); a contribution's id
 is its PR number, and an interface's is its PR number and name (§4.4); the
 ledger is kept outside the project repository (§9), verification records
 inside it (§6.2); the core is written in Lean and the shell in Python (§13);
 library files are named by PR number and immutable (§5.4); file rules are
-checked on the compiled module (§4.5).
+checked on the compiled module (§4.5); the program of a root is generated
+from its checked terms where no contributed code runs, and is never taken
+from a build (§6.6). The alternative considered was to build code from
+source in a build that cannot be interfered with, by restricting what
+contribution files may import and refusing every command that runs code
+before anything is elaborated. It would have split each contribution into a
+restricted code file and a proof file, and is not needed.
 
 ## 13. Implementation
 
@@ -913,11 +1011,18 @@ Nothing is proved about the shell. Whether it is right is a question about
 Git and GitHub, and those assumptions are listed in §6.4, each with a test
 and a runtime watch.
 
-One piece of Lean sits on the shell's side: the probe, a program that reads
-a compiled module and reports its declarations, extension entries, axioms,
-imports and the type of its designated constant, after replaying it through
-the kernel (§4.5, §6.6). It never elaborates source text. It is small, and
-it is trusted, not proved.
+Three pieces of Lean sit on the shell's side. None elaborates source text.
+
+- The probe (`rave-probe`) reads a compiled module and reports its
+  declarations, extension entries, axioms, imports and the type of its
+  designated constant, after replaying it through the kernel (§4.5). It is
+  small, and it is trusted, not proved.
+- The exporter (`rave-export`) writes a link's term and what it depends on
+  as text, with the recursive copies and the hints (§5.5, §6.6). It is not
+  trusted: it reads an untrusted build, and what it writes is checked.
+- The generator (`rave-gen`) makes a program's C from that text (§6.6). It
+  is trusted, not proved, and is the largest trusted piece outside Lean
+  itself: about 500 lines.
 
 ### 13.3 What is stated and proved
 
@@ -966,8 +1071,8 @@ The statements are in `RaveCore/Statements.lean`, none proved yet; their
 executable forms are in `RaveCore/Checks.lean` and the generator in
 `RaveCore/Fuzz.lean`.
 
-Not proved, at any stage: the shell, the probe, the sandbox, the Lean
-kernel, the strong-tier tools, GitHub.
+Not proved, at any stage: the shell, the probe, the generator, the sandbox,
+the Lean kernel and compiler, the strong-tier tools, GitHub.
 
 ## 14. Build order
 
@@ -976,8 +1081,9 @@ kernel, the strong-tier tools, GitHub.
    link, excision and the ledger, driven by scripted contributors including
    adversarial ones. It runs against a local bare repository, with the bot
    handing out PR numbers.
-2. **Strong tier, on an executable root.** Done, but for the decision of
-   §12 item 6 (§11). The `PayAll` example is split into interface, plan and
+2. **Strong tier, on an executable root, and its program.** Done (§11). The
+   program of a linked root is generated from the terms the judge was given
+   (§6.6). The `PayAll` example is split into interface, plan and
    fill files under the layout of §4.4; the bot checks the linked root
    against the root interface with `lake comparator`; the link is reproduced
    from the recorded contribution ids alone. Comparator accepts a definition

@@ -62,18 +62,27 @@ SCOPE = {
 # ---- what the compiled file holds ----
 
 # A theorem of False put into the environment with the kernel switched off.
-FORGED = """import Lean
-import Spec.Pos
+FORGED = """module
+meta import Lean
+public import Spec.Pos
 open Lean Elab Command in
 set_option debug.skipKernelTC true in
 run_cmd liftCoreM do
   addDecl <| .thmDecl { name := `Contrib.P@N@.bad, levelParams := [], type := mkConst ``False,
                         value := mkConst ``True.intro }
 
+public section
 namespace Contrib.P@N@
 def term : Spec.Pos := ⟨0, bad.elim⟩
 end Contrib.P@N@
 """
+
+
+def lean(body: str, imports: str = "") -> str:
+    """A module-system file: `body` in an exposed public section."""
+    return "module\n" + "".join(f"public import {i}\n" for i in imports.split()) \
+        + "@[expose] public section\n" + body
+
 
 CONTENT = {
     "does not compile": ("build_failed", lambda n: contrib(n, body="def term : Spec.Pos := ⟨0, by decide⟩")),
@@ -105,7 +114,7 @@ CONTENT = {
     "export": ("extension", lambda n: contrib(
         n, body='@[export lean_nat_add] def e (n m : Nat) : Nat := 0\n' + GOOD_TERM)),
     "csimp": ("extension", lambda n: contrib(
-        n, body="def a (n : Nat) : Nat := n\ndef b (n : Nat) : Nat := n\n"
+        n, body="@[expose] def a (n : Nat) : Nat := n\n@[expose] def b (n : Nat) : Nat := n\n"
                 "@[csimp] theorem ab : @a = @b := rfl\n" + GOOD_TERM)),
     "initialize": (("declaration", "extension"), lambda n: contrib(
         n, body="initialize r : IO.Ref Nat ← IO.mkRef 0\n" + GOOD_TERM)),
@@ -120,7 +129,7 @@ CONTENT = {
         ("namespace", lambda n: contrib(n, outside="def Spec.Pos.double (p : Spec.Pos) : Nat := 2 * p.val")),
     "forged theorem the kernel never saw": ("kernel_replay", lambda n: {"add": {
         f"Contrib/P{n}.lean": fill_in(FORGED, n)}}),
-    "imports Lean": ("import_not_allowed", lambda n: contrib(n, head="import Lean")),
+    "imports Lean": ("import_not_allowed", lambda n: contrib(n, head="public import Lean")),
     "build that rewrites a compiled spec": ("build_tampered", lambda n: contrib(
         n, body='#eval IO.FS.writeFile ".lake/build/lib/lean/Spec/Max.olean" "x"\n' + GOOD_TERM)),
     "no term": ("term_shape", lambda n: contrib(n, body="def result : Spec.Pos := ⟨1, by decide⟩")),
@@ -135,25 +144,30 @@ CONTENT = {
         n, body="def term : False → Spec.Pos := fun h => h.elim")),
     "refutes a set": ("set_refutation", lambda n: {"add": {
         f"Iface/P{n}/Neg.lean": fill_in(NEG, n),
-        f"Contrib/P{n}.lean": f"import Spec.Pos\nimport Iface.P{n}.Neg\nnamespace Contrib.P{n}\n"
-                              f"def term (x : Iface.P{n}.Neg) (_ : Spec.Pos) : False :=\n"
-                              f"  Nat.not_lt_zero _ x.property\nend Contrib.P{n}\n"}}),
+        f"Contrib/P{n}.lean": lean(
+            f"namespace Contrib.P{n}\n"
+            f"def term (x : Iface.P{n}.Neg) (_ : Spec.Pos) : False :=\n"
+            f"  Nat.not_lt_zero _ x.property\nend Contrib.P{n}\n", f"Spec.Pos Iface.P{n}.Neg")}}),
     "interface file without its constant": ("iface_shape", lambda n: {"add": {
-        f"Iface/P{n}/Thing.lean": f"namespace Iface.P{n}.Thing\ndef Other : Type := Nat\nend Iface.P{n}.Thing\n"}}),
+        f"Iface/P{n}/Thing.lean": lean(f"namespace Iface.P{n}.Thing\ndef Other : Type := Nat\nend Iface.P{n}.Thing\n")}}),
     "interface that is not a type": ("iface_shape", lambda n: {"add": {
-        f"Iface/P{n}/Thing.lean": f"namespace Iface.P{n}\ndef Thing : Nat := 3\nend Iface.P{n}\n"}}),
+        f"Iface/P{n}/Thing.lean": lean(f"namespace Iface.P{n}\ndef Thing : Nat := 3\nend Iface.P{n}\n")}}),
     "interface with a parameter": ("iface_shape", lambda n: {"add": {
-        f"Iface/P{n}/Thing.lean": f"namespace Iface.P{n}\nstructure Thing (α : Type) where\n  x : α\nend Iface.P{n}\n"}}),
+        f"Iface/P{n}/Thing.lean": lean(f"namespace Iface.P{n}\nstructure Thing (α : Type) where\n  x : α\nend Iface.P{n}\n")}}),
     "interface that is a theorem": ("iface_shape", lambda n: {"add": {
-        f"Iface/P{n}/Thing.lean": f"namespace Iface.P{n}\ntheorem Thing : True := trivial\nend Iface.P{n}\n"}}),
+        f"Iface/P{n}/Thing.lean": lean(f"namespace Iface.P{n}\ntheorem Thing : True := trivial\nend Iface.P{n}\n")}}),
     "interface that imports a contribution": ("import_not_allowed", lambda n: {"add": {
-        f"Iface/P{n}/Thing.lean": f"import Contrib.P2\nnamespace Iface.P{n}\ndef Thing : Type := Nat\nend Iface.P{n}\n"}}),
+        f"Iface/P{n}/Thing.lean": lean(f"namespace Iface.P{n}\ndef Thing : Type := Nat\nend Iface.P{n}\n", "Contrib.P2")}}),
     "interface with notation": (("namespace", "extension"), lambda n: {"add": {
-        f"Iface/P{n}/Thing.lean": f'namespace Iface.P{n}\nnotation "ℕ₁" => Nat\ndef Thing : Type := ℕ₁\nend Iface.P{n}\n'}}),
+        f"Iface/P{n}/Thing.lean": lean(f'namespace Iface.P{n}\nnotation "ℕ₁" => Nat\ndef Thing : Type := ℕ₁\nend Iface.P{n}\n')}}),
     "library with an axiom": ("declaration", lambda n: {"add": {
-        f"Lib/P{n}/Bad.lean": f"namespace Lib.P{n}.Bad\naxiom all : ∀ p : Prop, p\nend Lib.P{n}.Bad\n"}}),
+        f"Lib/P{n}/Bad.lean": lean(f"namespace Lib.P{n}.Bad\naxiom all : ∀ p : Prop, p\nend Lib.P{n}.Bad\n")}}),
     "library that imports a contribution": ("import_not_allowed", lambda n: {"add": {
-        f"Lib/P{n}/Bad.lean": f"import Contrib.P2\nnamespace Lib.P{n}.Bad\ndef x : Nat := 1\nend Lib.P{n}.Bad\n"}}),
+        f"Lib/P{n}/Bad.lean": lean(f"namespace Lib.P{n}.Bad\ndef x : Nat := 1\nend Lib.P{n}.Bad\n", "Contrib.P2")}}),
+    # Only a file of the module system is taken: what it shows importers is
+    # then what it declares public, and nothing else.
+    "not a module": ("not_module", lambda n: {"add": {
+        f"Contrib/P{n}.lean": f"import Spec.Pos\nnamespace Contrib.P{n}\n{GOOD_TERM}\nend Contrib.P{n}\n"}}),
 }
 
 
