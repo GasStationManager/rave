@@ -1,0 +1,6 @@
+name = "iotamper"
+[[lean_lib]]
+name = "Lib"
+[[lean_exe]]
+name = "main"
+root = "Main"

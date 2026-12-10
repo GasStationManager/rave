@@ -585,20 +585,28 @@ extensions alone, and initializers are never listed.
 
 Not covered:
 
-- **Contributions that can reach Lean's own API.** A file that imports
-  `Lean`, directly or through a library that exports it (Mathlib does), can
-  run its own code while it is elaborated, and that code can edit the
-  environment: among other things, replace what the compiler stored for a
-  definition. Measured (`examples/lean/TamperCompiled.lean`): eight lines
-  after `def f (n : Nat) := n + 1` make `#eval f 0` print `42`, here and in
-  every file that imports it, while the kernel proves `f 0 = 1`. The module's
-  declarations, axioms and list of extensions are those of an honest file;
-  the probe sees nothing, and Comparator, which checks terms, would not
-  either. Kernel replay does catch a forged theorem made the same way.
-  Under the default import roots the API is out of reach (`import
-  Std.Tactic.Do` does not expose `Lean.Elab.Command`), so the default policy
-  keeps this out by refusing the import. For a project that needs Mathlib
-  and an executable root, it is open (§12).
+- **Code that runs during the build.** Building a file can run code its
+  author wrote, with the build's permissions. `#eval` is enough, and it needs
+  no import. So everything a build writes is what the contributor wanted it
+  to be: compiled modules, the code stored in them, generated C, object
+  files. Kernel replay and Comparator establish the terms again from those
+  files. Nothing establishes the compiled code again. Two measurements:
+  - With `Init` alone (`examples/lean/iotamper/`). A second file's `#eval`
+    rewrites the C file already generated for the first. The modules build,
+    the program is linked afterwards, and it prints `42` where the kernel
+    proves `1`. Both compiled modules are those of honest files. The import
+    rule does not prevent this, and neither does any check on the compiled
+    module.
+  - With Lean's API in reach (`examples/lean/TamperCompiled.lean`). A file
+    that imports `Lean`, directly or through a library that exports it
+    (Mathlib does), can replace what the compiler stored for a definition
+    from inside the elaborator, with no file access at all. `#eval f 0`
+    prints `42`, here and in every file that imports it. The probe sees an
+    honest module, and Comparator, which checks terms, would too. Kernel
+    replay does catch a forged theorem made the same way.
+
+  So today a linked root carries the kernel-level claim and no claim about
+  the program that runs. What would give one is open (§12 item 6).
 - **The compiler** and the overrides inside Lean's own library are trusted.
 - **Builds that differ.** Elaboration can behave differently from one run to
   the next. The gate judges the build it ran, which is why a link is checked
@@ -772,9 +780,15 @@ roots (`tests/`, 14 tests, about three minutes):
   level `verified` and the rest are not; the judge run again on a plain
   export of main accepts; the link's text is reproduced from the ledger's
   record of it; an excision removes the records it must.
-- Two ways to make compiled code differ from the checked definition
-  (`examples/lean/UnsafeTwin.lean`, `TamperCompiled.lean`): the first is
-  refused by the gate, the second only by the import policy (§6.6).
+- Three ways to make compiled code differ from the checked definition
+  (`examples/lean/UnsafeTwin.lean`, `TamperCompiled.lean`, `iotamper/`): the
+  first is refused by the gate; the second only by the import policy; the
+  third, which needs no import, by nothing yet (§6.6). The third was run on
+  a plain Lake project in the gate's order (modules, then program), not
+  against the bot.
+- Lean's separate code generator (`leanir`) on that project with the second
+  and third applied: the C it regenerates from the compiled modules carries
+  neither change. Linking a program in that mode failed (§12 item 6).
 
 Not tested: a real hosting service or CI; a sandbox for the gate's own build
 (Comparator brings its own); the strong tier per PR; interface tests; claims;
@@ -797,20 +811,42 @@ Each has a proposed default for version 1.
 4. Abuse limits. Default: a first-time account's PR needs a maintainer's
    approval before CI runs, and open PRs per account are capped.
 5. Where the bot's storage for the ledger is (§9).
-6. The execution guarantee for a project whose contributions can reach
-   Lean's API (§6.6). Candidates:
-   - Split code from proof. Code goes in files that may import only `Init`
-     and `Std` (and other code files); proofs about it go in files that may
-     import anything. The program is assembled from code files alone, so no
-     file that could touch the compiler contributes compiled code that runs.
-     An interface becomes a carrier type and a predicate on it, which is also
-     the form Comparator takes natively (definition targets and theorems
-     about them). Cost: code cannot compute with Mathlib's own types.
-   - Generate the final program's code again from checked definitions, in a
-     build no contributor code runs in. Keeps one file per contribution and
-     lets code use any type; it is a sizeable trusted program driving the
-     compiler.
-   - Restrict such projects to roots that are propositions.
+6. The execution guarantee (§6.6): that the program run for a root computes
+   the checked term. Comparator's method for terms is to treat everything a
+   build wrote as untrusted and check the terms again in a process the
+   contributor's code never ran in. The same is needed for code, and there
+   are two ways to get it.
+   - **Generate the code again from the checked terms**, in a process that
+     runs no contributor code and reads nothing a contributor wrote except
+     the terms. Places no limit on what contribution files import or do.
+     Lean 4.35 ships a tool of this shape, `leanir`: code generation as a
+     separate process that reads a compiled module and compiles its
+     definitions from their terms. It is experimental (option
+     `compiler.postponeCompile`, marked internal, off by default, files must
+     use the module system). Measured: with both tampers of §6.6 applied to
+     a build, the C that `leanir` regenerates from the compiled modules
+     carries neither. Not yet working here: linking a program in that mode
+     failed on a symbol name. Still to be closed: `leanir` also reads data
+     that is not a kernel term (which declarations to compile and under what
+     options, pattern-matching information, instances, `csimp` entries), and
+     each item has to be derived again, checked against the terms, or
+     refused.
+   - **Build the code from source in a build that cannot be interfered
+     with.** A file limited to `Init` and `Std` cannot name Lean's API
+     (measured: none of the 1147 modules they import is under `Lean`), so
+     its author's code runs during the build only through a few commands
+     (`#eval` and its relatives, initializers). A trusted front end that
+     refuses those commands before running anything gives an honest build.
+     The refusal has to come before execution; a check on the compiled
+     module is too late. For a project that needs Mathlib this forces a
+     split: code in restricted files, proofs about it in files that may
+     import anything and whose compiled code is never linked. An interface
+     becomes a carrier type and a predicate on it, the form Comparator takes
+     natively. Cost: code cannot compute with Mathlib's own types, and every
+     contribution is two files.
+
+   Until one is built, a project can restrict itself to roots that are
+   propositions, for which the kernel-level claim is the whole claim.
 
 Decided: contribution files may import each other (§4.6); a contribution's id
 is its PR number, and an interface's is its PR number and name (§4.4); the
