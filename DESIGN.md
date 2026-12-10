@@ -551,14 +551,96 @@ Each has a proposed default for version 1.
 
 Decided: contribution files may import each other (§4.6); a contribution's id
 is its PR number (§4.4); the ledger is kept outside the project repository
-(§9).
+(§9); the core is written in Lean and the shell in Python (§13).
 
-## 13. Build order
+## 13. Implementation
 
-1. **Gate and fold on a toy project.** The trusted metaprogram, the compile
-   tier, status, and the ledger, driven by scripted contributors including
+The code is split in two, and only one half is worth proving.
+
+### 13.1 Core, in Lean
+
+The core makes every decision. It is pure: data in, data out, no I/O and no
+clock (the time is an input). It holds:
+
+- the data model of §3 (interfaces, contributions, imports);
+- status, at both evidence levels, and the alarm;
+- the link step and its selection policy;
+- the gate's decision on a PR, given what was observed about it (§5, §6.1);
+- the bot's step: from the current state and one event, the new ledger
+  records and the actions to take (merge, comment, close, excise).
+
+It is written in Lean from the start and compiled to one executable that
+reads and writes JSON. There is no second implementation in another language,
+so nothing has to be kept in agreement with it. It ships as a prebuilt
+binary, so a project on another backend does not need a Lean toolchain to run
+the protocol.
+
+It is written to be proved about: integers, never floats; structured refusal
+codes, never message text, in anything a decision depends on; identity by
+assigned numbers, never by hashes.
+
+### 13.2 Shell, in Python
+
+The shell does everything that touches the world: Git, the GitHub API, the
+sandbox, running Lean. It is Python, standard library only. Its rule is that
+it makes no decisions: it gathers observations, hands them to the core, and
+carries out exactly the actions the core returns.
+
+Nothing is proved about the shell. Whether it is right is a question about
+Git and GitHub, and those assumptions are listed in §6.4, each with a test
+and a runtime watch.
+
+One piece of Lean sits on the shell's side: the metaprogram that reads a
+compiled contribution and reports its type, axioms, declared names and
+imports (§4.4). It runs inside Lean's elaborator, it is small, and it is
+trusted, not proved.
+
+### 13.3 What is stated and proved
+
+Each statement is a claim this document already makes in prose.
+
+Status and link:
+
+- if an interface is solved, a closed term of its type exists that uses only
+  whitelisted axioms, given that every merged judgment is true;
+- under the same assumption the alarm never fires;
+- adding a contribution never makes a solved interface unsolved;
+- the link step terminates, including when plans form a cycle, and what it
+  produces uses only solved contributions;
+- after an excision, no remaining contribution imports a removed one.
+
+Gate decision:
+
+- an accepted PR changes no existing file and no protected path;
+- every interface an accepted contribution names exists;
+- an accepted contribution's declarations are in its own namespace.
+
+Independence:
+
+- two PRs each accepted against the same main are both still acceptable after
+  the other merges, in either order (library PRs excepted, §5.4).
+
+The proofs use the same axiom whitelist the project imposes on contributions,
+and nothing else.
+
+### 13.4 Order of work
+
+Statements are written with the definitions, from the first day. Each is also
+an executable check, run over scripted and fuzzed inputs; that is cheap and
+finds most problems. Proofs come after the pilot, once the design has stopped
+moving: a proof written before then would be redone.
+
+Not proved, at any stage: the shell, the metaprogram, the sandbox, the Lean
+kernel, the strong-tier tools, GitHub.
+
+## 14. Build order
+
+1. **Core, gate and shell on a toy project.** The Lean core with its
+   statements as executable checks, the trusted metaprogram, the compile
+   tier, status and the ledger, driven by scripted contributors including
    adversarial ones (added axiom, redefined notation, modified spec file,
-   mixed-kind PR).
+   mixed-kind PR, a top-level name that clashes, a push between check and
+   merge).
 2. **`rave submit`** from hole-style files, with `vibe` as the first client.
 3. **Orchestrator adapter**: an open interface as the root goal of a private
    swarm.
@@ -566,4 +648,5 @@ is its PR number (§4.4); the ledger is kept outside the project repository
    (two swarms on different model families, and single-agent `vibe`), a real
    repository and the real gate.
 5. **Strong tier** in both modes, with an excision exercised on purpose.
-6. Later: incentives, a second backend.
+6. **Proofs** of the core's statements (§13.3).
+7. Later: incentives, a second backend.
