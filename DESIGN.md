@@ -243,6 +243,15 @@ A contribution file declares one public constant. A trusted metaprogram in
   `unsafe`, `partial`, `implemented_by`, `extern`, `opaque`, or global
   attributes, instances and notation. `native_decide` is a project setting,
   off by default.
+- **Namespaces.** Every declaration of `Contrib/<I>/P<n>.lean` is inside the
+  namespace `Contrib.<I>.P<n>`, and every declaration of `Iface/<Name>.lean`
+  inside `Iface.<Name>`. The gate checks this on the compiled file, not the
+  text. Without it two contributions that each pass can both declare a
+  top-level `helper`, and the link step then fails with "environment already
+  contains 'helper'" (`examples/lean/clash/`). With it, contributions accepted
+  independently can always be imported together. `Lib/` has no such
+  partition, which is why library PRs are merged one at a time against a full
+  rebuild (§5.4).
 - The lexical scan for these is a pre-check. The gate is the authority.
 
 ### 4.6 Imports between contributions
@@ -372,7 +381,26 @@ Elaborating a Lean file runs arbitrary code. So:
 - Only the bot merges, after the gate passes on the PR rebased on main.
 - `Spec/`, `gate/`, `rave.toml` and the workflows are protected paths.
 
-### 6.4 Canary
+### 6.4 What the gate assumes about Git and GitHub
+
+The gate's decisions are only as good as what it is told. These are the
+assumptions, each with how the project holds or watches it.
+
+| | assumption | held by | watched by |
+|---|---|---|---|
+| G1 | PR numbers are unique and never reused | GitHub | bot refuses an id already in the ledger |
+| G2 | the merged commit is the one that was checked | merging by head SHA, compare-and-swap | ledger records the checked and the merged SHA |
+| G3 | only the bot changes main | branch protection | every commit on main must match a ledger record, else alarm |
+| G4 | the change list is complete: every added, modified, deleted or renamed path, with file modes (symlinks, submodules) | read from the Git trees, not from the PR description | gate recomputes it from the two commits |
+| G5 | the gate and workflow that run are main's | workflow trigger settings, protected paths | gate version in every ledger record |
+| G6 | the account reported for a PR is its author | GitHub | none |
+| G7 | Git object ids do not collide | Git | none |
+
+Beyond these the gate assumes the Lean kernel and the strong-tier tools are
+sound, and that the sandbox contains what runs in it. §3's alarm is the watch
+on the first.
+
+### 6.5 Canary
 
 `solved(⊥)` is always computed (§3). A project can also keep a standing open
 interface `False` with nothing requiring it, so that a contributor who finds
@@ -495,10 +523,11 @@ a sketch; nothing was run.
 
 ## 11. Measured and not measured
 
-Compiled on Lean v4.35.0 (`examples/lean/check.sh`, 7 files): the three rows
+Compiled on Lean v4.35.0 (`examples/lean/check.sh`, 9 checks): the three rows
 of the table in §4.2; the `vcgen` example ported from `vibe` in bundle form,
 its plan and link on the standard three axioms and its two runs; one level of
-`@[specialize]`.
+`@[specialize]`; the name clash between two bare contributions and its
+absence under the namespace rule (`examples/lean/clash/`).
 
 Not tested: nested plans (a plan applied to a plan) for both checking and
 specialization; frame conditions across an abstract callee; exception-heavy

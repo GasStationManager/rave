@@ -16,4 +16,15 @@ expect ParametricBarrier.lean error "Not a definitional equality"
 expect ParametricLink.lean    ok    "'linkedA' does not depend on any axioms"
 expect VcgenParametric.lean   ok    "'linked' depends on axioms: [propext, Classical.choice, Quot.sound]"
 expect Specialize.lean        ok    "iter._at_.linked.spec_0"
+
+link() {  # dir  ok|error  pattern
+  out=$( cd "clash/$1" && lean -o P1.olean P1.lean && lean -o P2.olean P2.lean && LEAN_PATH=. lean Link.lean 2>&1 ); rc=$?
+  rm -f clash/$1/*.olean
+  if [ "$2" = ok ] && [ $rc -ne 0 ]; then echo "FAIL clash/$1: expected to link"; fail=1; return; fi
+  if [ "$2" = error ] && [ $rc -eq 0 ]; then echo "FAIL clash/$1: expected an error"; fail=1; return; fi
+  if ! grep -qF -- "$3" <<<"$out"; then echo "FAIL clash/$1: missing '$3'"; fail=1; return; fi
+  echo "ok   clash/$1"
+}
+link bare       error "environment already contains 'helper' from P1"
+link namespaced ok    "3"
 exit $fail
