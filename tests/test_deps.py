@@ -43,9 +43,13 @@ class Deps(unittest.TestCase):
     def test_build_cannot_write_outside_its_tree(self):
         target = self.tmp / "elsewhere"
         ledger = self.bot.ledger_path
-        for path in (target, ledger, self.deps / "new"):
-            r = self.submit(lambda n: {f"Contrib/P{n}.lean": writes(n, str(path))})
-            self.assertEqual((r["decision"], r["code"]), ("refuse", "build_failed"), r)
+        # The dependencies are there for the build, read-only: the write fails.
+        r = self.submit(lambda n: {f"Contrib/P{n}.lean": writes(n, str(self.deps / "new"))})
+        self.assertEqual((r["decision"], r["code"]), ("refuse", "build_failed"), r)
+        # The rest of the machine is not there for it at all: a write to
+        # such a path goes to a file system that ends with the build.
+        for path in (target, ledger):
+            self.submit(lambda n: {f"Contrib/P{n}.lean": writes(n, str(path))})
         self.assertFalse(target.exists())
         self.assertFalse((self.deps / "new").exists())
         self.assertNotIn(b"changed", ledger.read_bytes())

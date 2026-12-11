@@ -1,0 +1,156 @@
+# The rave bot in a job of a project's own repository. The project's workflow
+# checks out main (never the pull request) and then uses this action; see
+# examples/github/rave.yml. What the job runs is rave at the version named in
+# `uses:` and the project's main. A pull request's files are fetched as data
+# and are built only inside the sandbox, which has no network, none of the
+# job's environment and none of its files but the tree being built.
+name: rave
+description: Gate a pull request of a rave project and merge it if accepted; link a root; print the status.
+
+inputs:
+  command:
+    description: gate, link or status
+    default: gate
+  hub:
+    description: A clone of the project whose remote `origin` is the shared repository
+    default: ${{ github.workspace }}
+  pr:
+    description: The pull request's number (gate)
+    default: ${{ github.event.pull_request.number }}
+  author:
+    description: The account the pull request is from (gate)
+    default: ${{ github.event.pull_request.user.login }}
+  head:
+    description: The commit to gate (gate)
+    default: ${{ github.event.pull_request.head.sha }}
+  root:
+    description: The root to link (link)
+  level:
+    description: compiled or verified (link, status)
+    default: compiled
+  deps:
+    description: The project's dependencies, fetched and built, as a directory to use as .lake/packages
+  comment:
+    description: Whether to post the decision on the pull request
+    default: "true"
+  token:
+    description: Used to post the comment
+    default: ${{ github.token }}
+
+outputs:
+  decision:
+    description: accept or refuse (gate); ok or failed (link)
+    value: ${{ steps.run.outputs.decision }}
+  state:
+    description: The bot's directory in this job; a link leaves its program under programs/
+    value: ${{ steps.run.outputs.state }}
+
+runs:
+  using: composite
+  steps:
+    - name: Sandbox
+      shell: bash
+      run: sh "$GITHUB_ACTION_PATH/.github/sandbox.sh"
+
+    - name: Version
+      id: key
+      shell: bash
+      run: |
+        cd "$GITHUB_ACTION_PATH"
+        echo "toolchain=$(tr -c 'A-Za-z0-9.\n' '-' < lean-toolchain)" >> "$GITHUB_OUTPUT"
+        echo "rave=$(find . -type f \( -name '*.lean' -o -name 'lakefile.toml' -o -name 'lake-manifest.json' -o -name lean-toolchain \) \
+               -not -path './.lake/*' -not -path './tests/*' -not -path './examples/*' -not -path './experiments/*' \
+               | sort | xargs sha256sum | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+    - name: Kept toolchain
+      uses: actions/cache@v4
+      with:
+        path: ~/.elan
+        key: rave-elan-${{ runner.os }}-${{ steps.key.outputs.toolchain }}
+
+    - name: Kept build of rave
+      uses: actions/cache@v4
+      with:
+        path: ${{ github.action_path }}/.lake/build
+        key: rave-build-${{ runner.os }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.rave }}
+
+    - name: Lean and rave
+      shell: bash
+      run: |
+        if [ ! -x "$HOME/.elan/bin/lake" ]; then
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+        fi
+        echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+        export PATH="$HOME/.elan/bin:$PATH"
+        cd "$GITHUB_ACTION_PATH" && lake build
+
+    # What the bot keeps of builds of main, so that a job compiles only what
+    # the pull request adds. Each entry is checked against digests before use.
+    - name: Kept builds of main
+      uses: actions/cache@v4
+      with:
+        path: |
+          ${{ runner.temp }}/rave-state/cache
+          ${{ runner.temp }}/rave-state/manifests
+        key: rave-state-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ inputs.pr }}
+        restore-keys: rave-state-
+
+    - name: Run
+      id: run
+      shell: bash
+      env:
+        COMMAND: ${{ inputs.command }}
+        HUB: ${{ inputs.hub }}
+        PR: ${{ inputs.pr }}
+        AUTHOR: ${{ inputs.author }}
+        HEAD: ${{ inputs.head }}
+        ROOT: ${{ inputs.root }}
+        LEVEL: ${{ inputs.level }}
+        DEPS: ${{ inputs.deps }}
+      run: |
+        state="$RUNNER_TEMP/rave-state"; out="$RUNNER_TEMP/rave-result.json"
+        mkdir -p "$state"; : > "$out"
+        set +e
+        echo "state=$state" >> "$GITHUB_OUTPUT"
+        cd "$GITHUB_ACTION_PATH"
+        bot=(--hub "$HUB" --state "$state" --remote origin ${DEPS:+--deps "$DEPS"})
+        case "$COMMAND" in
+          gate)
+            git -C "$HUB" fetch -q origin "+refs/pull/$PR/head:refs/rave/pr/$PR" || exit 2
+            if [ "$(git -C "$HUB" rev-parse "refs/rave/pr/$PR")" != "$HEAD" ]; then
+              echo "::notice::pull request $PR has moved past $HEAD; the run for its newer commit decides"
+              exit 0
+            fi
+            python3 -m rave submit "${bot[@]}" --pr "$PR" --author "$AUTHOR" --head "$HEAD" --json > "$out"; rc=$?
+            decision=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["decision"])' "$out" 2>/dev/null || echo error)
+            ;;
+          link)
+            python3 -m rave link "${bot[@]}" --root "$ROOT" --level "$LEVEL" --json > "$out"; rc=$?
+            [ $rc -eq 0 ] && decision=ok || decision=failed
+            ;;
+          status)
+            python3 -m rave status "${bot[@]}" --level "$LEVEL" | tee -a "$GITHUB_STEP_SUMMARY"; rc=${PIPESTATUS[0]}
+            decision=ok
+            ;;
+          *) echo "unknown command: $COMMAND"; exit 2 ;;
+        esac
+        echo "decision=$decision" >> "$GITHUB_OUTPUT"
+        # Keep the builds of the newest commits only.
+        ls -t "$state/cache" 2>/dev/null | tail -n +4 | while read -r c; do
+          rm -rf "$state/cache/$c" "$state/manifests/$c.json"
+        done
+        exit $rc
+
+    - name: Report
+      if: always() && inputs.command == 'gate' && steps.run.outputs.decision != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        PR: ${{ inputs.pr }}
+        COMMENT: ${{ inputs.comment }}
+      run: |
+        python3 "$GITHUB_ACTION_PATH/.github/report.py" "$RUNNER_TEMP/rave-result.json" > "$RUNNER_TEMP/rave-report.md"
+        cat "$RUNNER_TEMP/rave-report.md" >> "$GITHUB_STEP_SUMMARY"
+        if [ "$COMMENT" = true ]; then
+          gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -F body=@"$RUNNER_TEMP/rave-report.md" --silent
+        fi

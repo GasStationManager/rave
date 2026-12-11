@@ -168,14 +168,23 @@ def run_bounded(cmd: list[str], cwd: Path, timeout: float, env: dict | None = No
     return rc, out.decode(errors="replace")
 
 
-def build(dir: Path, modules: list[str], timeout: float = 900, confine: bool = False) -> tuple[bool, str]:
-    """Build `modules` in `dir`. With `confine`, the build can write nowhere
-    but `dir` and has no network (where `bwrap` is installed): that is for a
-    tree with contributed code in it, whose build runs that code."""
+#: For `deps`: the tree's own `.lake/packages`, taken as it is found.
+OWN = object()
+
+
+def build(dir: Path, modules: list[str], timeout: float = 900, confine: bool = False,
+          deps=OWN) -> tuple[bool, str]:
+    """Build `modules` in `dir`. With `confine`, the build is confined to
+    `dir` and reads its dependencies at `deps` (see `run_confined`,
+    `tree_reads`): that is for a tree with contributed code in it, whose
+    build runs that code."""
     if not modules:
         return True, ""
     cmd = ["lake", "build", *[f"+{m}" for m in modules]]
-    rc, out = run_bounded(confined(cmd, dir, [dir]) if confine else cmd, dir, timeout)
+    if confine:
+        rc, out = run_confined(cmd, dir, timeout, writable=[dir], readable=tree_reads(dir, deps))
+    else:
+        rc, out = run_bounded(cmd, dir, timeout)
     return rc == 0, out
 
 
@@ -201,8 +210,8 @@ def probe(path: str, modules: list[str], config: dict, timeout: float = 900) -> 
         f.write("\n".join(allowed) + "\n")
         f.flush()
         cmd = [str(bin_dir() / "rave-probe"), "--extensions", f.name, *modules]
-        rc, out, err = run_bounded(confined(cmd, HERE, []), HERE, timeout,
-                                   env={"LEAN_PATH": path}, split=True)
+        rc, out, err = run_confined(cmd, HERE, timeout, env={"LEAN_PATH": path}, split=True,
+                                    readable=[Path(f.name), *map(Path, filter(None, path.split(os.pathsep)))])
     if rc != 0:
         raise ShellError(f"the probe failed ({rc}):\n{(err or out)[-2000:]}")
     try:
@@ -234,29 +243,86 @@ def strong_check(dir: Path, config: str, paranoid: bool, timeout: float = 3600,
 
 def search_path(build: Path, packages: Path | None) -> str:
     """Where the compiled modules are, given a build directory and the
-    directory of the dependencies."""
+    directory of the dependencies. A tree reaches its dependencies through
+    a link; their directories are named here as they really are."""
     dirs = [build / "lib" / "lean"]
     if packages is not None:
-        dirs += sorted(packages.glob("*/.lake/build/lib/lean"))
+        dirs += sorted(Path(os.path.realpath(d)) for d in packages.glob("*/.lake/build/lib/lean"))
     return os.pathsep.join(str(d) for d in dirs)
 
 
-def lean_path(dir: Path) -> str:
+def lean_path(dir: Path, deps=OWN) -> str:
     """Where the compiled modules of a built tree and its dependencies are."""
-    return search_path(dir / ".lake" / "build", dir / ".lake" / "packages")
+    return search_path(dir / ".lake" / "build", dir / ".lake" / "packages" if deps is OWN else deps)
 
 
-def confined(cmd: list[str], cwd: Path, writable: list[Path]) -> list[str]:
-    """`cmd` with the file system read-only except `writable`, no network,
-    and its own process table, so that nothing it starts is left running
-    when it ends; where `bwrap` is installed. `cmd` itself where it is not."""
-    if shutil.which("bwrap") is None:
-        return cmd
-    args = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-            "--unshare-net", "--unshare-pid", "--die-with-parent", "--chdir", str(cwd)]
+def tree_reads(dir: Path, deps=OWN) -> list[Path]:
+    """What a command working in the tree `dir` has to be able to read: the
+    tree and its dependencies. Those are at `deps` (nowhere, for `None`).
+    A tree that contributed code has built in is asked nothing: its link to
+    them is whatever that code left there. Only for a tree the caller made
+    itself is the link followed (`OWN`)."""
+    if deps is not OWN:
+        return [dir] + ([Path(deps)] if deps else [])
+    packages = dir / ".lake" / "packages"
+    return [dir] + ([Path(os.path.realpath(packages))] if packages.is_symlink() else [])
+
+
+#: The system's own directories, which a confined command may read.
+SYSTEM_DIRS = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc")
+#: What a confined command is told of the environment it is started from.
+ENV_KEPT = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "ELAN_HOME")
+
+
+def toolchain_dirs() -> list[Path]:
+    """Where Lean is installed, and the gate's own executables."""
+    env = tool_env()
+    dirs = [Path(env.get("ELAN_HOME") or Path.home() / ".elan"), bin_dir()]
+    for tool in ("lake", "lean", "leanc"):
+        found = shutil.which(tool, path=env["PATH"])
+        if found:
+            dirs += [Path(found).parent, Path(found).resolve().parent.parent]
+    kept = []
+    for d in dirs:
+        inside = any(str(d) == s or str(d).startswith(s + "/") for s in SYSTEM_DIRS)
+        if d.is_dir() and d not in kept and not inside and d not in (Path("/"), Path.home()):
+            kept.append(d)
+    return kept
+
+
+def confined(cmd: list[str], cwd: Path, writable: list[Path], readable: list[Path] = (),
+             env: dict | None = None) -> list[str]:
+    """`cmd` as `bwrap` runs it confined; see `run_confined`."""
+    kept = {k: v for k, v in tool_env().items() if k in ENV_KEPT}
+    args = ["bwrap", "--unshare-net", "--unshare-pid", "--die-with-parent", "--clearenv"]
+    for k, v in {**kept, **(env or {})}.items():
+        args += ["--setenv", k, v]
+    args += ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+    for d in SYSTEM_DIRS:
+        if os.path.islink(d):
+            args += ["--symlink", os.readlink(d), d]
+        elif os.path.isdir(d):
+            args += ["--ro-bind", d, d]
+    for r in [*toolchain_dirs(), Path(cwd), *readable]:
+        if os.path.exists(r):
+            args += ["--ro-bind", str(r), str(r)]
     for w in writable:
         args += ["--bind", str(w), str(w)]
-    return args + cmd
+    return args + ["--chdir", str(cwd)] + cmd
+
+
+def run_confined(cmd: list[str], cwd: Path, timeout: float, writable: list[Path] = (),
+                 readable: list[Path] = (), env: dict | None = None, split: bool = False):
+    """Run `cmd` where it can do little. It sees the system's directories,
+    the Lean installation, the gate's executables, `cwd` and `readable`,
+    all read-only, and `writable`; nothing else of the machine's files is
+    there for it. It has no network, its own process table (so nothing it
+    starts is left running when it ends), and of the environment only a few
+    harmless variables and `env`. This is what `bwrap` gives; where it is
+    not installed, `cmd` runs unconfined."""
+    if shutil.which("bwrap") is None:
+        return run_bounded(cmd, cwd, timeout, env=env, split=split)
+    return run_bounded(confined(cmd, cwd, writable, readable, env), cwd, timeout, split=split)
 
 
 def uses(export: Path, term: str, timeout: float = 900) -> list[int]:
@@ -264,7 +330,7 @@ def uses(export: Path, term: str, timeout: float = 900) -> list[int]:
     any number of steps: read off the text the judge is given, by trusted
     code that only reads."""
     cmd = [str(bin_dir() / "rave-gen"), "uses", "--export", str(export), "--root", term]
-    rc, out, err = run_bounded(confined(cmd, HERE, []), HERE, timeout, split=True)
+    rc, out, err = run_confined(cmd, HERE, timeout, readable=[export], split=True)
     lines = [l for l in out.splitlines() if l.startswith("{")]
     reply = json.loads(lines[-1]) if lines else {}
     if rc != 0 or not reply.get("ok"):
@@ -282,14 +348,16 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def export_root(dir: Path, module: str, term: str, out: Path, timeout: float = 900) -> tuple[bool, str]:
+def export_root(dir: Path, module: str, term: str, out: Path, timeout: float = 900,
+                deps=OWN) -> tuple[bool, str]:
     """Write `term` of `module`, as built in `dir`, out as text: the export
     the judge and the generator read. This loads files a build that ran
     contributed code wrote, so it is confined and its output is only text."""
     out.mkdir(parents=True, exist_ok=True)
     cmd = [str(bin_dir() / "rave-export"), module, term, str(out / "main.export"),
            str(out / "twins.export"), str(out / "hints.json"), *CONTRIBUTED]
-    rc, log = run_bounded(confined(cmd, dir, [out]), dir, timeout, env={"LEAN_PATH": lean_path(dir)})
+    rc, log = run_confined(cmd, dir, timeout, writable=[out], readable=tree_reads(dir, deps),
+                           env={"LEAN_PATH": lean_path(dir, deps)})
     if rc != 0:
         return False, log
     # Trusted steps write beside these files later. So the directory must
@@ -326,7 +394,7 @@ def generate(tdir: Path, out: Path, imports: list[str], term: str, root: str, ru
            "--root", term, "--type", root, "--run", run, "--module", module, "--c", str(c)]
     for m in imports:
         cmd += ["--import", m]
-    rc, text = run_bounded(confined(cmd, tdir, [out]), tdir, timeout, env={"LEAN_PATH": lean_path(tdir)})
+    rc, text = run_confined(cmd, tdir, timeout, writable=[out], env={"LEAN_PATH": lean_path(tdir)})
     lines = [l for l in text.splitlines() if l.startswith("{")]
     report = json.loads(lines[-1]) if lines else {"ok": False, "error": text[-2000:]}
     if rc != 0 or not report.get("ok"):
@@ -409,13 +477,18 @@ def artifacts(build: Path, copy_to: Path | None = None) -> dict[str, str]:
     return dict(sorted(out.items()))
 
 
+def plain_build_dir(dir: Path) -> bool:
+    """The way to the build directory of the tree `dir` leads through no link."""
+    lake = dir / ".lake"
+    return not lake.is_symlink() and not (lake / "build").is_symlink()
+
+
 def tree_artifacts(dir: Path, copy_to: Path | None = None) -> dict[str, str]:
     """`artifacts` of the build directory of the tree `dir`: nothing, if the
     way to it leads through a link."""
-    lake = dir / ".lake"
-    if lake.is_symlink() or (lake / "build").is_symlink():
+    if not plain_build_dir(dir):
         return {}
-    return artifacts(lake / "build", copy_to)
+    return artifacts(dir / ".lake" / "build", copy_to)
 
 
 def changed(before: dict[str, str], after: dict[str, str]) -> list[str]:

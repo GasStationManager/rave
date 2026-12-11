@@ -7,6 +7,7 @@ import json
 import sys
 
 from .bot import Bot
+from .remote import LedgerBranch, RemoteHub
 from .shell import ShellError, core
 
 
@@ -54,6 +55,10 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--deps", help="the project's dependencies, prepared: a directory "
                                       "used as .lake/packages (needs bwrap)")
         p.add_argument("--json", action="store_true")
+        p.add_argument("--remote", help="--hub is a clone, and this remote of it is the shared "
+                                        "repository: main is moved there, and the ledger is kept "
+                                        "there on a branch (for a CI job)")
+        p.add_argument("--ledger-branch", default="rave-ledger")
         return p
 
     p = sub.add_parser("selfcheck", help="run the core's checks on generated cases")
@@ -65,6 +70,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--pr", type=int, required=True)
     p.add_argument("--head", required=True)
     p.add_argument("--dry-run", action="store_true", help="gate only")
+    p.add_argument("--author", help="whose pull request it is, where the hosting service "
+                                    "hands out the numbers")
     p = bot_cmd("status", "what is solved, open, refuted")
     p.add_argument("--level", choices=["compiled", "verified"], default="compiled")
     p = bot_cmd("link", "assemble a root and check the result")
@@ -84,37 +91,51 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{k:8d}  {name}")
             print("failures:", r["failures"] or "none")
             return 0 if r["ok"] else 1
-        bot = Bot(a.hub, a.state, deps=a.deps)
-        if a.cmd == "open":
-            out = {"pr": bot.open_pr(a.author)}
-            text = str(out["pr"])
-        elif a.cmd == "submit":
-            out = bot.submit(a.pr, a.head, dry_run=a.dry_run)
-            text = out["decision"] + (f": {out['code']} {out['detail']}" if out["decision"] == "refuse" else "")
-            if out.get("commit"):
-                text += f"\nmerged as {out['commit'][:12]}"
-        elif a.cmd == "status":
-            out = bot.status(a.level)
-            text = show_status(out)
-        elif a.cmd == "link":
-            out = bot.link(a.root, a.level)
-            text = out["text"] if out["ok"] else f"no link: {out.get('code', out.get('reason'))} {out.get('detail', '')}"
-            text += show_program(out.get("program"))
-        elif a.cmd == "program":
-            out = bot.program(a.revision)
-            text = show_program(out).strip()
-        else:
-            out = bot.excise(a.pr, a.reason)
-            text = "removed: " + ", ".join(f"P{i}" for i in out["removed"])
-        print(json.dumps(out, indent=2) if a.json else text)
-        if a.cmd == "submit":
-            return 0 if out["decision"] == "accept" else 1
-        if a.cmd in ("link", "program"):
-            return 0 if out["ok"] else 1
-        return 0
+        if not a.remote:
+            return run(a, Bot(a.hub, a.state, deps=a.deps))
+        bot = Bot(RemoteHub(a.hub, a.remote), a.state, deps=a.deps)
+        kept = LedgerBranch(bot, f"refs/heads/{a.ledger_branch}")
+        kept.pull()
+        try:
+            return run(a, bot)
+        finally:
+            kept.push()
     except ShellError as e:
         print(f"rave: {e}", file=sys.stderr)
         return 2
+
+
+def run(a: argparse.Namespace, bot: Bot) -> int:
+    """Carry out a bot command and print its result."""
+    if a.cmd == "open":
+        out = {"pr": bot.open_pr(a.author)}
+        text = str(out["pr"])
+    elif a.cmd == "submit":
+        if a.author:
+            bot.open_pr(a.author, a.pr)
+        out = bot.submit(a.pr, a.head, dry_run=a.dry_run)
+        text = out["decision"] + (f": {out['code']} {out['detail']}" if out["decision"] == "refuse" else "")
+        if out.get("commit"):
+            text += f"\nmerged as {out['commit'][:12]}"
+    elif a.cmd == "status":
+        out = bot.status(a.level)
+        text = show_status(out)
+    elif a.cmd == "link":
+        out = bot.link(a.root, a.level)
+        text = out["text"] if out["ok"] else f"no link: {out.get('code', out.get('reason'))} {out.get('detail', '')}"
+        text += show_program(out.get("program"))
+    elif a.cmd == "program":
+        out = bot.program(a.revision)
+        text = show_program(out).strip()
+    else:
+        out = bot.excise(a.pr, a.reason)
+        text = "removed: " + ", ".join(f"P{i}" for i in out["removed"])
+    print(json.dumps(out, indent=2) if a.json else text)
+    if a.cmd == "submit":
+        return 0 if out["decision"] == "accept" else 1
+    if a.cmd in ("link", "program"):
+        return 0 if out["ok"] else 1
+    return 0
 
 
 if __name__ == "__main__":

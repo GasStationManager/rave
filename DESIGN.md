@@ -606,12 +606,25 @@ Elaborating a Lean file runs arbitrary code. So:
   the scope rule (§6.1): a PR may only add files in three directories.
 
 The local bot confines a build of contributed code when `bwrap` is
-installed: the build can write to its own tree and nowhere else, has no
-network, and has its own process table, so nothing it started is running
-once it has ended. It can still read the machine's files; a deployment
-needs more than this. The exporter and the generator (§6.6) are confined
-the same way, to their output directory. Without `bwrap` nothing is
-confined, and a project with dependencies is refused (below).
+installed. The build is given a file system of its own that holds the
+system's directories, the Lean installation, the dependencies and its own
+tree, and nothing else of the machine: not the repository, the ledger, the
+bot's kept builds, the gate's source or anyone's home directory. Only the
+tree can be written. A write anywhere else either fails or goes to a
+directory that ends with the build. The build has no network, its own
+process table (so nothing it started is running once it has ended), and of
+the bot's environment a fixed handful of variables (`PATH`, `HOME`, the
+locale), so a token given to the bot's process is not given to the build.
+The probe, the exporter and the generator (§6.6) run the same way, each
+with what it has to read and its output directory. After a build the tree
+is not asked where its dependencies are: the link to them is the build's
+to change, and what runs next is given the place the bot knows. Without
+`bwrap` nothing is confined, and a project with dependencies is refused
+(below).
+
+This is what makes a hosted runner usable (§11): a job there holds a token
+for the repository, and a build that could read the job's files and
+environment could take it.
 
 After a build, its tree is something contributed code wrote. The bot
 treats it so:
@@ -661,8 +674,9 @@ code in it gets them as a link to that directory, and since its builds are
 confined to the tree, it can read them and cannot change them. The one tree
 without contributed code (§5.5 step 3) has them as files of its own and
 builds their object code there, once. Measured: a contributed build that
-writes into a dependency, into the bot's ledger or anywhere else outside
-its tree fails, and the contribution is refused.
+writes into a dependency fails, and the contribution is refused; one that
+writes to the bot's ledger or to another path outside its tree changes
+nothing there.
 
 ### 6.4 What the gate assumes about Git and GitHub
 
@@ -826,6 +840,63 @@ Measured (`tests/test_program.py`):
 - The specification altered in the build tree: no program, and the judge
   rejects.
 
+### 6.7 The bot as a CI job
+
+A project should not need a machine of its own. The bot therefore also runs
+as a job of the project's repository on its hosting service, started by each
+pull request (`action.yml`; a project's whole setup is the workflow file
+`examples/github/rave.yml`).
+
+A job has a clone, an empty directory for the bot's state, and the shared
+repository as a remote. Three things differ from the local bot:
+
+- **Main moves by a push.** The merge commit is pushed with the condition
+  that main on the remote still is the commit the gate checked. If it is
+  not, nothing moved; the job fetches main and gates again, as the local bot
+  does after losing its compare-and-swap. So jobs for different pull
+  requests run side by side with no lock between them. A push that fails
+  for another reason (no access, no network) is an error and is not
+  retried as a lost race.
+- **The ledger is a branch** of the same repository (`rave-ledger`), holding
+  the one file. A job reads it at its start and pushes its new entries at
+  its end, with the same condition. If another job pushed first, its entries
+  stay and this job's are put after them, renumbered and linked again. The
+  branch shares no history with main, so no contributor's tree holds it,
+  and it needs nothing set up. It is as safe from rewriting as the
+  repository's other branches are; a project that wants more keeps it
+  elsewhere (§12, item 5).
+- **Pull request numbers are the service's.** The bot notes the account of
+  a number the first time it gates it.
+
+Kept builds of main are a cache the service stores between jobs. A job that
+finds none builds main from nothing, and every kept build is checked against
+its digests before use (§6.3), so the cache is for speed only.
+
+The job holds a token that can push to the repository. It is given main's
+workflow and main's files, never the pull request's; the pull request is
+fetched as data and built in the sandbox of §6.3, which holds none of the
+job's files or environment. That sandbox is the only thing between
+contributed code and the token.
+
+Measured, on a stand-in remote (`tests/test_remote.py`, and `action.yml`
+itself run by `.github/workflows/ci.yml` on a hosted runner): two jobs that
+share nothing but the remote merge two pull requests, the second from a
+clone made before the first merge and with nothing kept; a refusal leaves
+main where it was; a job overtaken between its check and its push says so
+in the ledger, gates again and merges on the new main; its ledger entries
+land after the other job's with the chain intact; a push to a remote that
+is gone is an error.
+
+Not run: any of this on real pull requests. That leaves the event that
+starts the job, the token's rights, the comment on the pull request, pull
+requests from forks, and a branch rule that lets only the job push to main.
+Known gaps: a job stopped between its push of main and its push of the
+ledger leaves a merge with no ledger entry (G3's watch, §6.4, reports it;
+nothing repairs it yet); a project's dependencies (§6.3) must be prepared
+in the job before the action runs, and no workflow does that yet; the gate
+and the push run in one job, where two jobs would keep the token off the
+machine that built contributed code.
+
 ## 7. What the checker does not settle
 
 - **Usefulness of a decomposition.** §5.1.
@@ -951,14 +1022,16 @@ a sketch; nothing was run.
 
 ## 11. Measured and not measured
 
-Compiled on Lean v4.36.0 (`examples/lean/check.sh`, 12 checks): the three rows
+Compiled on Lean v4.36.0 (`examples/lean/check.sh`, 13 checks): the three rows
 of the table in §4.2; the `vcgen` example ported from `vibe` in bundle form,
 its plan and link on the standard three axioms and its two runs; one level of
 `@[specialize]`; the name clash between two bare contributions and its
-absence under the namespace rule (`examples/lean/clash/`).
+absence under the namespace rule (`examples/lean/clash/`); a copy of a
+function defined by well-founded recursion, derived from its checked term,
+compiled and run (§12, item 6).
 
 Build-order steps 1 and 2 (§14), on Lean v4.36.0, a toy project with four
-roots (`tests/`, 38 tests, about twelve minutes; two more are skipped unless
+roots (`tests/`, 43 tests, about twelve minutes; two more are skipped unless
 asked for):
 
 - The core's checks (§13.3) on 3,000 generated projects and 6,000 generated
@@ -1028,6 +1101,18 @@ asked for):
   ordinary build of main prints 42; the program prints 1. About 14 minutes.
 - Builds confined to their tree, on the toy project with a stand-in for
   dependencies (`tests/test_deps.py`).
+- What a build can see (`tests/test_isolation.py`, §6.3): a build step that
+  looks for a file elsewhere on the machine, the ledger, the repository,
+  the kept builds, the gate's source, and a variable set in the bot's
+  environment finds none of them, with a control that a failing step does
+  fail the build; a tree whose link to the dependencies was pointed
+  elsewhere, with nothing of that place given to what runs next.
+- The bot as jobs that share only a remote repository
+  (`tests/test_remote.py`, §6.7).
+- A hosted runner (`.github/workflows/ci.yml`): on GitHub's stock Ubuntu
+  runner (2 cores, 7 GB) `bwrap` works as the runner comes, with no
+  setup; rave builds in 47 s including the toolchain download, and this
+  whole list except the Mathlib project runs in about ten minutes.
 - What a build leaves behind (`tests/test_isolation.py`, §6.3): links
   planted to a file outside the tree, under every name the bot has written
   to after a build and inside the build directory, with that file
@@ -1053,7 +1138,9 @@ asked for):
 - An earlier experiment with Lean's separate code generator
   (`experiments/codegen/`), which the generator of §6.6 replaced.
 
-Not tested: a real hosting service or CI; a sandbox for the gate's own build
+Not tested: pull requests on a real hosting service (the bot's hub is a
+local repository; only rave's own tests have run on a hosted runner); a
+sandbox for the gate's own build
 (Comparator brings its own); the strong tier per PR; interface tests; claims;
 nested plans (a plan applied to a plan) for specialization; frame conditions
 across an abstract callee; exception-heavy monad stacks in bundle form;
@@ -1077,11 +1164,22 @@ Each has a proposed default for version 1.
    refutations only.
 4. Abuse limits. Default: a first-time account's PR needs a maintainer's
    approval before CI runs, and open PRs per account are capped.
-5. Where the bot's storage for the ledger is (§9).
+5. Where the bot's storage for the ledger is (§9). As a CI job the bot
+   keeps it on a branch of the project's repository (§6.7), which needs no
+   setup and is no better protected than the repository. A separate
+   repository with its own credentials is the alternative.
 6. Termination of generated programs. The check on a recursive copy shows
    that the program returns the right value when it returns (§6.6). A
    forged copy that satisfies its equation and loops is not excluded.
-   Default: accept this; a root's executable tests (§7) run the program.
+   Lean's own termination proof does not cover this: it is about the
+   function the kernel has, and the copy is a second definition that
+   reaches the generator from an untrusted build. Default: accept this; a
+   root's executable tests (§7) run the program. A way to close it for
+   well-founded recursion is to take no copy at all: the checked term is
+   `fix F`, and `copy x := F x (fun y _ => copy y)` compiles, runs and
+   recurses only where the termination proof says the argument is smaller
+   (`examples/lean/DerivedCopy.lean`, two functions). Structural recursion
+   has no such form yet, and the derived copy's speed is not measured.
 7. Whether files must be Lean modules (§4.5). The rule came with the move
    to Lean 4.36, on the way to an earlier plan for §6.6 that needed it. The
    generator as built does not. Keeping it costs contributors a header and
@@ -1303,10 +1401,13 @@ the Lean kernel and compiler, the strong-tier tools, GitHub.
    against the root interface with `lake comparator`; the link is reproduced
    from the recorded contribution ids alone. Comparator accepts a definition
    that is not a proposition, which the design depended on.
-3. **`rave submit`** from hole-style files, with `vibe` as the first client.
-4. **Orchestrator adapter**: an open interface as the root goal of a private
+3. **The bot as a CI job** (§6.7). Built and run against a stand-in
+   remote, on a hosted runner. Next: a project repository with real pull
+   requests.
+4. **`rave submit`** from hole-style files, with `vibe` as the first client.
+5. **Orchestrator adapter**: an open interface as the root goal of a private
    swarm.
-5. **Pilot**: a small verified library, three parties on different harnesses
+6. **Pilot**: a small verified library, three parties on different harnesses
    (two swarms on different model families, and single-agent `vibe`), a real
    repository and the real gate. A verified root alone shows little: one
    party could have done nearly all of it. So at least one run assigns the
@@ -1316,8 +1417,8 @@ the Lean kernel and compiler, the strong-tier tools, GitHub.
    to be replaced, and how much earlier work carried over. That measures
    whether a party can state a useful intermediate contract before it knows
    how another will meet it.
-6. **Strong tier in the bot**, in both modes, with an excision exercised on
+7. **Strong tier in the bot**, in both modes, with an excision exercised on
    purpose. The run on a link is built (step 2); the per-PR mode and an
    excision triggered by a strong-tier finding are not.
-7. **Proofs** of the core's statements (§13.3).
-8. Later: incentives, a second backend.
+8. **Proofs** of the core's statements (§13.3).
+9. Later: incentives, a second backend.

@@ -38,6 +38,7 @@ whose plan mode is the same idea in hole form.
 | `RaveExport.lean` | `rave-export`: writes a linked root's term and what it depends on as text. Not trusted; its output is checked |
 | `RaveGen.lean` | `rave-gen`: checks that text with the kernel and compiles a program from it. Trusted, not proved |
 | `rave/` | the shell, in Python (standard library only): git, builds, a local bot, the ledger. It makes no decisions |
+| `action.yml` | the bot as a job of a project's repository on GitHub |
 | `tests/` | a toy project and its scripted contributors |
 | `examples/lean/` | the small Lean files behind the design's measured claims |
 | `experiments/codegen/` | an earlier experiment on generating code apart from the build, replaced by `rave-gen` |
@@ -49,7 +50,8 @@ Needs Lean v4.36.0 (through `elan`), Python 3.11 or later and git 2.38 or
 later. The strong tier also needs `bwrap` (the `bubblewrap` package); without
 it links are made at level `compiled`, its tests are skipped, builds of
 contributed code are not confined, and a project with dependencies is
-refused.
+refused. All of this is on GitHub's hosted Ubuntu runner as it comes:
+`.github/workflows/ci.yml` builds rave and runs the tests there.
 
     lake build                                   # rave-core, rave-probe, rave-export, rave-gen
     python3 -m rave selfcheck                    # the core's checks on generated cases
@@ -71,6 +73,16 @@ directory of its own:
 offering a commit. `link` also generates the root's program, if `rave.toml`
 names one, and leaves it under `DIR/programs/R<k>/` once the link is on main. `program` builds it
 again from main alone and compares it with what the link recorded.
+
+**On GitHub.** A project needs one workflow file, `examples/github/rave.yml`,
+copied to `.github/workflows/` on its main branch. Each pull request is then
+gated by a job on a hosted runner and merged by it if accepted; the decision
+is posted on the pull request; the ledger is kept on the branch
+`rave-ledger`. The bot's commands take `--remote origin` for this: `--hub`
+is then a clone, main is moved on the remote, and the ledger is read from
+and pushed to it. This has run against a stand-in repository
+(`tests/test_remote.py`, and the `action` job of `.github/workflows/ci.yml`)
+and not yet on real pull requests (DESIGN §6.7).
 
 A project that requires other packages (Mathlib) needs them prepared once,
 for the manifest on main, in a tree where no contributed code is built: for

@@ -28,7 +28,7 @@ class Bot:
         operator for the manifest on main: a directory to be used as
         `.lake/packages`. A tree with contributed code in it sees it
         read-only, which only a sandbox can ensure."""
-        self.hub = Hub(hub)
+        self.hub = hub if isinstance(hub, Hub) else Hub(hub)
         self.state = Path(state)
         self.deps = Path(deps).resolve() if deps else None
         if self.deps and shutil.which("bwrap") is None:
@@ -84,9 +84,15 @@ class Bot:
                 f.write(json.dumps(entry, sort_keys=True).encode() + b"\n")
             return entry
 
-    def open_pr(self, author: str) -> int:
+    def open_pr(self, author: str, number: int | None = None) -> int:
+        """Hand out the next pull request number; or, where the hosting
+        service numbers pull requests, note that `number` is `author`'s. The
+        first account noted for a number keeps it."""
         with self._lock("state"):
-            number = 1 + sum(1 for e in self.ledger() if e["event"] == "opened")
+            if number is None:
+                number = 1 + sum(1 for e in self.ledger() if e["event"] == "opened")
+            elif self.author_of(number) is not None:
+                return number
             self.record("opened", pr=number, author=author)
             return number
 
@@ -151,7 +157,7 @@ class Bot:
                     shell.artifacts(self.cache / anc, copy_to=tmp / ".lake" / "build")
                     break
             self._give_deps(tmp)
-            ok, log = shell.build(tmp, shell.modules_in(files), self.build_timeout, confine=True)
+            ok, log = shell.build(tmp, shell.modules_in(files), self.build_timeout, confine=True, deps=self.deps)
             if not ok:
                 raise ShellError(f"main does not build at {commit}:\n{log[-2000:]}")
             return self._keep(tmp, commit)
@@ -195,12 +201,14 @@ class Bot:
                     before = shell.artifacts(self.built(main), copy_to=cand / ".lake" / "build")
                     self._give_deps(cand)
                     t0 = time.monotonic()
-                    ok, log = shell.build(cand, reply["modules"], self.build_timeout, confine=True)
+                    ok, log = shell.build(cand, reply["modules"], self.build_timeout, confine=True, deps=self.deps)
                     tampered = shell.changed(before, shell.tree_artifacts(cand))
+                    if not shell.plain_build_dir(cand):
+                        tampered = tampered or [".lake/build"]
                     probes = []
                     if ok and not tampered:
                         try:
-                            probes = shell.probe(shell.lean_path(cand), reply["modules"],
+                            probes = shell.probe(shell.lean_path(cand, self.deps), reply["modules"],
                                                  request["config"], self.build_timeout)
                         except ShellError as e:
                             self.record("gate_error", pr=pr, head=head, base=main, detail=str(e)[-2000:])
@@ -297,16 +305,18 @@ class Bot:
             for path, text in added.items():
                 (dir / path).parent.mkdir(parents=True, exist_ok=True)
                 (dir / path).write_text(text)
-            ok, log = shell.build(dir, [plan["module"]], self.build_timeout, confine=True)
+            ok, log = shell.build(dir, [plan["module"]], self.build_timeout, confine=True, deps=self.deps)
+            if ok and not shell.plain_build_dir(dir):
+                ok, log = False, "the build replaced its build directory by a link"
             probes, todo = [], [plan["module"]] if ok else []
             while todo:
-                new = shell.probe(shell.lean_path(dir), todo, c["config"], self.build_timeout)
+                new = shell.probe(shell.lean_path(dir, self.deps), todo, c["config"], self.build_timeout)
                 probes += new
                 seen = {p["module"] for p in probes}
                 todo = sorted({i for p in new for i in p.get("imports", [])
                                if i.split(".")[0] in shell.MODULE_DIRS} - seen)
             if ok:
-                exported, elog = shell.export_root(dir, plan["module"], term, out, self.build_timeout)
+                exported, elog = shell.export_root(dir, plan["module"], term, out, self.build_timeout, deps=self.deps)
                 if not exported:
                     raise ShellError(f"the link could not be exported:\n{elog[-2000:]}")
                 # From here on nothing is read from the build: the judge and
@@ -453,10 +463,10 @@ class Bot:
         try:
             self.hub.export(main, dir)
             self._give_deps(dir)
-            ok, log = shell.build(dir, [module], self.build_timeout, confine=True)
+            ok, log = shell.build(dir, [module], self.build_timeout, confine=True, deps=self.deps)
             if not ok:
                 return {"ok": False, "reason": "the link does not build", "detail": log[-2000:]}
-            ok, log = shell.export_root(dir, module, f"{module}.term", out, self.build_timeout)
+            ok, log = shell.export_root(dir, module, f"{module}.term", out, self.build_timeout, deps=self.deps)
             if not ok:
                 return {"ok": False, "reason": "the link could not be exported", "detail": log[-2000:]}
             program = self._program(out, self._trusted(main, files), recorded["imports"],

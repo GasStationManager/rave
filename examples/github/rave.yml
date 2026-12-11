@@ -1,0 +1,69 @@
+# For a rave project: copy to .github/workflows/rave.yml on main.
+#
+# Every pull request is gated, and merged by the bot if the gate accepts it.
+# The job runs with main's workflow and main's files; the pull request's
+# files are fetched as data and built in a sandbox. A link is made on
+# request (Actions, "Run workflow").
+#
+# The repository's settings must let workflows write: Settings, Actions,
+# General, Workflow permissions, "Read and write permissions". Nothing else
+# is set up: the ledger is kept on the branch `rave-ledger`, which the bot
+# creates.
+name: rave
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      root:
+        description: The root to link (empty for the status only)
+      level:
+        description: compiled or verified
+        default: verified
+
+permissions:
+  contents: write
+  pull-requests: write
+
+# One job per pull request at a time. Jobs of different pull requests run
+# side by side: main moves only by a push that names the main a job checked.
+concurrency:
+  group: rave-${{ github.event.pull_request.number || 'link' }}
+
+jobs:
+  gate:
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4   # main, with its history; never the pull request
+        with:
+          fetch-depth: 0
+      - uses: GasStationManager/rave@main
+
+  link:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: GasStationManager/rave@main
+        if: inputs.root != ''
+        id: link
+        with:
+          command: link
+          root: ${{ inputs.root }}
+          level: ${{ inputs.level }}
+      - uses: GasStationManager/rave@main
+        with:
+          command: status
+          level: ${{ inputs.level }}
+      - uses: actions/upload-artifact@v4
+        if: inputs.root != ''
+        with:
+          name: programs
+          path: ${{ steps.link.outputs.state }}/programs
+          if-no-files-found: ignore

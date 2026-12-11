@@ -18,6 +18,7 @@ expect VcgenParametric.lean   ok    "'linked' depends on axioms: [propext, Class
 expect Specialize.lean        ok    "iter._at_.linked.spec_0"
 expect UnsafeTwin.lean        ok    "42"
 expect TamperCompiled.lean    ok    "42"
+expect DerivedCopy.lean       ok    "(1021, 21, 1021, 21)"
 
 link() {  # dir  ok|error  pattern
   out=$( cd "clash/$1" && lean -o P1.olean P1.lean && lean -o P2.olean P2.lean && LEAN_PATH=. lean Link.lean 2>&1 ); rc=$?

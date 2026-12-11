@@ -55,3 +55,60 @@ jobs:
           status=${PIPESTATUS[0]}
           echo "::notice title=tests::$(grep -E '^(Ran|OK|FAILED)' ../tests.log | tr '\n' ' ') in $(( $(date +%s) - start )) s"
           exit $status
+
+  # The action a project uses (action.yml), on a stand-in for a project: a
+  # repository beside the job with two pull requests in it. Everything runs
+  # but what only a hosting service has: the event, the token, the comment.
+  action:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: A project and two pull requests
+        run: python3 .github/demo.py "$RUNNER_TEMP/demo" >> "$GITHUB_ENV"
+
+      - name: Gate the first
+        id: first
+        uses: ./
+        with:
+          hub: ${{ env.CLONE }}
+          pr: 1
+          author: alice
+          head: ${{ env.HEAD1 }}
+          comment: "false"
+
+      - name: Gate the second
+        id: second
+        continue-on-error: true
+        uses: ./
+        with:
+          hub: ${{ env.CLONE }}
+          pr: 2
+          author: mallory
+          head: ${{ env.HEAD2 }}
+          comment: "false"
+
+      - name: Status
+        uses: ./
+        with:
+          command: status
+          hub: ${{ env.CLONE }}
+
+      - name: What the shared repository holds now
+        env:
+          FIRST: ${{ steps.first.outputs.decision }}
+          SECOND: ${{ steps.second.outputs.decision }}
+        run: |
+          set -x
+          test "$FIRST" = accept
+          test "$SECOND" = refuse
+          git -C "$ORIGIN" cat-file -e main:Contrib/P1.lean
+          ! git -C "$ORIGIN" cat-file -e main:Spec/Extra.lean
+          test "$(git -C "$ORIGIN" rev-parse main^2)" = "$HEAD1"
+          events=$(git -C "$ORIGIN" show rave-ledger:ledger.jsonl | python3 -c 'import sys, json; print(" ".join(json.loads(l)["event"] for l in sys.stdin))')
+          test "$events" = "opened gate merged opened gate"
+          echo "::notice title=action::two pull requests gated through action.yml: $FIRST, $SECOND; ledger: $events"
+

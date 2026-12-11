@@ -5,6 +5,7 @@ only when the probe gave it in full."""
 
 import json
 import os
+import shutil
 import stat
 import tempfile
 import unittest
@@ -124,6 +125,53 @@ class Links(ProjectCase):
             self.assertEqual((bot.built(main) / "lib" / "lean" / "Spec" / "Pos.olean").read_bytes(), good)
         finally:
             self.assertTrue(bot._intact(main))
+
+
+@unittest.skipUnless(shutil.which("bwrap"), "needs bwrap")
+class Reads(ProjectCase):
+    """What a build of contributed code can see of the machine it runs on."""
+
+    def gate(self, command: str) -> str:
+        n = self.bot.open_pr("mallory")
+        body = at_build(["sh", "-c", command])
+        r = self.bot.submit(n, offer(self.hub, self.main(), {f"Contrib/P{n}.lean": pos(n, body=body)}),
+                            dry_run=True)
+        return r["decision"] if r["decision"] == "accept" else r["code"]
+
+    def test_a_build_sees_its_tree_and_the_toolchain_and_little_else(self):
+        secret = Path(self._tmp.name) / "secret.txt"
+        secret.write_text("a credential")
+        with mock.patch.dict(os.environ, {"RAVE_TEST_TOKEN": "a credential"}):
+            # The commands do run, and a failing one fails the build.
+            self.assertEqual(self.gate("test -e lakefile.toml"), "accept")
+            self.assertEqual(self.gate("false"), "build_failed")
+            for name, command in {
+                "a file elsewhere on the machine": f"test ! -e {secret}",
+                "the bot's ledger": f"test ! -e {self.bot.ledger_path}",
+                "the repository": f"test ! -e {self.hub.path}",
+                "the bot's kept builds": f"test ! -e {self.bot.cache}",
+                "the bot's environment": "test -z $RAVE_TEST_TOKEN",
+                "the gate's source": f"test ! -e {shell.HERE / 'rave'}",
+            }.items():
+                with self.subTest(name):
+                    self.assertEqual(self.gate(command), "accept")
+
+    def test_a_tree_is_not_asked_where_its_dependencies_are(self):
+        # A build can point its own link to the dependencies anywhere. What
+        # runs on the tree afterwards is given the place the bot knows.
+        tmp = Path(self._tmp.name)
+        tree, deps, elsewhere = tmp / "tree", tmp / "deps", tmp / "elsewhere"
+        for d in (tree / ".lake", deps / "lib" / ".lake" / "build" / "lib" / "lean",
+                  elsewhere / "lib" / ".lake" / "build" / "lib" / "lean"):
+            d.mkdir(parents=True)
+        (tree / ".lake" / "packages").symlink_to(elsewhere)
+        for given in (deps, None):
+            reads = [*shell.tree_reads(tree, given), *map(Path, shell.lean_path(tree, given).split(os.pathsep))]
+            args = shell.confined(["true"], tree, [], shell.tree_reads(tree, given))
+            for path in (*reads, *map(Path, (a for a in args if a.startswith("/")))):
+                self.assertFalse(path.is_relative_to(elsewhere), path)
+        # A tree the caller made itself is taken as it is.
+        self.assertIn(elsewhere, shell.tree_reads(tree))
 
 
 class ColdAndWarm(ProjectCase):
