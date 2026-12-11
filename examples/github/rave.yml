@@ -5,10 +5,10 @@
 # files are fetched as data and built in a sandbox. A link is made on
 # request (Actions, "Run workflow").
 #
-# The repository's settings must let workflows write: Settings, Actions,
-# General, Workflow permissions, "Read and write permissions". Nothing else
-# is set up: the ledger is kept on the branch `rave-ledger`, which the bot
-# creates.
+# Nothing else is set up: the ledger is kept on the branch `rave-ledger`,
+# which the bot creates. Not yet run on real pull requests (DESIGN §6.7). If
+# the job's pushes are refused, see Settings, Actions, General, Workflow
+# permissions.
 name: rave
 
 on:
