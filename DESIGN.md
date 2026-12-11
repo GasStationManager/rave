@@ -993,8 +993,9 @@ files and build traces came out byte for byte the same
 (`experiments/layout/same_layout.sh`). The sandbox of §6.3 now does
 this. Before, it bound the tree where it was, and the directories above
 it showed through: that is how the pull request of §6.7 told the hosted
-runner from another machine. That pull request is now refused on every
-machine.
+runner from another machine. The same build step in a new pull request
+of that repository is now refused there, as it is everywhere, and an
+ordinary one beside it was merged.
 
 That removes the accidents (an absolute path, a home directory, a search
 path). It does not stop a file that wants to tell machines apart: the
