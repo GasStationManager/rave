@@ -632,6 +632,13 @@ contents of the system's directories, the kernel's own files, and how
 large and how fast it is. Lean is put at the fixed path when `elan`
 installed it; otherwise its directories are shown where they are.
 
+The sandbox costs a fixed amount per build and nothing per file: the
+compiler runs as it does outside, on the same files, bound and not
+copied. Measured on four cores: starting it takes 5 ms; the toy project
+builds in 0.45 s from nothing with it and without; the Mathlib project's
+twelve modules build in 13.3 s with it and 13.0 s without, and a build
+with nothing to do takes 6.2 s against 5.6 s.
+
 This is what makes a hosted runner usable (§11): a job there holds a token
 for the repository, and a build that could read the job's files and
 environment could take it.
