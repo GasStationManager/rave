@@ -35,6 +35,9 @@ inputs:
   comment:
     description: Whether to comment on pull requests (the decision; that a merged contribution no longer builds, or was removed)
     default: "true"
+  state-branch:
+    description: The branch the project's state is published on after each change of main (a page and state.json); empty for none
+    default: rave-state
   token:
     description: Used to post the comment
     default: ${{ github.token }}
@@ -110,9 +113,10 @@ runs:
         REASON: ${{ inputs.reason }}
         LEVEL: ${{ inputs.level }}
         DEPS: ${{ inputs.deps }}
+        STATE_BRANCH: ${{ inputs.state-branch }}
       run: |
         state="$RUNNER_TEMP/rave-state"; out="$RUNNER_TEMP/rave-result.json"
-        mkdir -p "$state"; : > "$out"
+        mkdir -p "$state"; : > "$out"; rm -f "$RUNNER_TEMP/rave-written.json"
         set +e
         echo "state=$state" >> "$GITHUB_OUTPUT"
         cd "$GITHUB_ACTION_PATH"
@@ -143,6 +147,11 @@ runs:
           *) echo "unknown command: $COMMAND"; exit 2 ;;
         esac
         echo "decision=$decision" >> "$GITHUB_OUTPUT"
+        # The state of the project, for people and agents: after anything that may have moved main.
+        if [ $rc -eq 0 ] && [ -n "$STATE_BRANCH" ] && { [ "$COMMAND" != gate ] || [ "$decision" = accept ]; }; then
+          python3 -m rave blueprint "${bot[@]}" --publish --state-branch "$STATE_BRANCH" --repository "$GITHUB_REPOSITORY" \
+            > "$RUNNER_TEMP/rave-blueprint.md" || echo "::warning::the state of the project could not be published"
+        fi
         # Keep the builds of the newest commits only.
         ls -t "$state/cache" 2>/dev/null | tail -n +4 | while read -r c; do
           rm -rf "$state/cache/$c" "$state/manifests/$c.json"
@@ -156,6 +165,7 @@ runs:
         GH_TOKEN: ${{ inputs.token }}
         PR: ${{ inputs.pr }}
         COMMENT: ${{ inputs.comment }}
+        RAVE_STATE_URL: ${{ inputs.state-branch != '' && format('{0}/{1}/tree/{2}', github.server_url, github.repository, inputs.state-branch) || '' }}
       run: |
         python3 "$GITHUB_ACTION_PATH/.github/report.py" "$RUNNER_TEMP/rave-result.json" > "$RUNNER_TEMP/rave-report.md"
         cat "$RUNNER_TEMP/rave-report.md" >> "$GITHUB_STEP_SUMMARY"

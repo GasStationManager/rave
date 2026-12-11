@@ -150,8 +150,11 @@ class Broken(unittest.TestCase):
         self.assertEqual(sorted(told), [bad, dep])
         self.assertIn("not on this machine", told[bad])
         self.assertIn(f"It imports #{bad}", told[dep])
+        # The file gathers what all the commands of one job wrote; the next job starts a new one.
+        Path(written).unlink()
         self.assertEqual(main(["status", "--hub", hub, "--state", state, "--written", written]), 0)
         self.assertEqual(report.notices(written), {})
+        Path(written).unlink()
         self.assertEqual(main(["excise", "--hub", hub, "--state", state, "--written", written,
                                "--broken", "--reason", "does not build"]), 0)
         told = report.notices(written)

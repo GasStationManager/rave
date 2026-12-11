@@ -110,5 +110,13 @@ jobs:
           test "$(git -C "$ORIGIN" rev-parse main^2)" = "$HEAD1"
           events=$(git -C "$ORIGIN" show rave-ledger:ledger.jsonl | python3 -c 'import sys, json; print(" ".join(json.loads(l)["event"] for l in sys.stdin))')
           test "$events" = "opened gate merged opened gate"
+          # The state of the project, published after the merge, is of main as it is now.
+          git -C "$ORIGIN" show rave-state:README.md | grep -q '```mermaid'
+          git -C "$ORIGIN" show rave-state:state.json | MAIN=$(git -C "$ORIGIN" rev-parse main) python3 -c '
+          import sys, json, os
+          s = json.load(sys.stdin)
+          assert s["main"] == os.environ["MAIN"], s["main"]
+          pos = next(i for i in s["interfaces"] if i["name"] == "Spec.Pos")
+          assert (pos["state"], pos["solved_by"]) == ("solved", 1), pos'
           echo "::notice title=action::two pull requests gated through action.yml: $FIRST, $SECOND; ledger: $events"
 

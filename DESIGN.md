@@ -1039,13 +1039,45 @@ nothing kept, and removed.
 
 ### 8.1 Reading the state
 
-The bot regenerates a status file after every merge and keeps one GitHub issue
-per open interface. A party picks work from either.
+The state of a project is one document, derived from main and from
+nothing else (`rave blueprint`, `rave/blueprint.py`): the roots; every
+interface with its declaration, the comment on it, and its state; every
+contribution with its account, what it provides and requires, and whether
+it is a fill, a plan or a refutation; the work list; the links. An
+interface is in one of five states:
+
+| state | meaning |
+|---|---|
+| verified | solved by contributions a verification record covers |
+| solved | solved at the compile tier |
+| open | not solved, not refuted, and needed: a root, or required by a live plan for something needed |
+| refuted | a refutation of it is merged |
+| not needed | none of the above: nothing that is needed requires it any more |
+
+The bot writes the document after every change of main, as three files
+on a branch of the repository that holds nothing else (`rave-state`):
+
+- `state.json`, for programs. An agent that wants work reads `work`, and
+  for each entry the interface's declaration and comment, the plans tried
+  for it, and what requires it.
+- `README.md`, which the hosting service shows as a page when the branch
+  is opened: the work list with what each entry asks for, a diagram
+  (interfaces as boxes, plans as circles), and tables. It needs nothing
+  switched on.
+- `index.html`, the same as one file with nothing to fetch: the diagram
+  laid out in layers from the roots, a panel with the declaration of
+  whatever is selected, and the tables. For a browser, or the service's
+  page hosting.
+
+A state is shown by a mark and a word as well as a colour. The same main
+gives the same three files, so a job that finds them there writes nothing.
+The branch shares no history with main and is only moved forward along
+main: a job that read an older main does not put it back. The gate's
+comment on a pull request links to it.
 
 A sound plan with a circular or needlessly strong requirement can sit
 unrefuted indefinitely, and its requirements stay on the work list. If such
-plans crowd it, the first remedy is to rank the list (for instance by how
-many open interfaces stand between an entry and a root), which keeps
+plans crowd it, the first remedy is to rank the list (§8.4), which keeps
 competing decompositions possible. Review as a merge condition comes after
 that, if at all.
 
@@ -1074,6 +1106,38 @@ because alternatives are useful at link time. A project can turn this off.
   hole into a parameter over a named interface (adding `Iface/` files for new
   ones, and naming spec hypotheses for `vcgen`), runs the compile tier, and
   opens the PR.
+
+### 8.4 Ranking, guidance and a pool of workers
+
+Not built; this is the plan the state document is the first step of.
+
+The project is an and-or graph: an interface is solved by any one fill or
+plan for it, a plan needs all it requires. That is the structure
+proof-number search works on. Each open interface gets a proof number, an
+estimate of the work left to solve it: 1 (or the maintainer's estimate)
+if it has no live plan, otherwise the least over its live plans of the sum
+over what the plan requires, and over filling it directly. The work list
+is ranked by walking down from each open root along the least numbers:
+the entries reached first are those whose solution brings a root closest.
+
+Parallel workers are spread by the same numbers. A claim (§8.2) adds to
+the number of the interface claimed, so the path through it looks more
+expensive to the next worker, who is led to a sibling or to another plan;
+when the claim lapses or its pull request is refused the number falls
+back. Claims are advisory, so the addition is a finite penalty, not an
+exclusion: a second worker joins a claimed interface when everything else
+is worse by more than the penalty.
+
+Both ways of working then read one list. A person or agent choosing for
+itself reads the ranked work list in the state document. A donated worker
+runs a loop with its own agent and its own keys (read the state, take the
+first entry it can, claim it, work, run the gate locally, open the pull
+request), so nothing of a donor's is handed to the maintainer. What is
+left for a maintainer's orchestrator is judgement: writing plans for
+interfaces nobody fills directly, estimates and priorities (a file on main
+only maintainers change, which moves the ranking and never the gate),
+and noticing an interface with many refused attempts, to plan it again or
+have it tested for a refutation.
 
 ## 9. Ledger: credit and audit
 
@@ -1158,7 +1222,7 @@ function defined by well-founded recursion, derived from its checked term,
 compiled and run (§12, item 6).
 
 Build-order steps 1 and 2 (§14), on Lean v4.36.0, a toy project with four
-roots (`tests/`, 52 tests, about fifteen minutes; two more are skipped unless
+roots (`tests/`, 55 tests, about fifteen minutes; two more are skipped unless
 asked for):
 
 - The core's checks (§13.3) on 3,000 generated projects and 6,000 generated
@@ -1281,6 +1345,16 @@ asked for):
   failure put right is taken back with `status --again`. A project whose
   own specification does not build is an error. The comments for the
   authors are produced from the ledger entries.
+- The state document (`tests/test_blueprint.py`, §8.1): on a project with
+  a plan and its fill, a refuted interface with the plan it killed, and a
+  plan whose requirement is open, the five states, the work list, who
+  provides and requires what, each declaration with its comment, and a
+  root found in a file its name does not suggest; the three files, with
+  the page's embedded data equal to `state.json`; the branch created,
+  left alone when nothing changed, moved on after a merge (which turns an
+  interface from open to not needed), and not put back by an older state;
+  the command run as a job against a remote. The page was looked at in a
+  browser, light and dark; no test opens it.
 - An earlier experiment with Lean's separate code generator
   (`experiments/codegen/`), which the generator of §6.6 replaced.
 
@@ -1573,7 +1647,10 @@ the Lean kernel and compiler, the strong-tier tools, GitHub.
 3. **The bot as a CI job** (§6.7). Built, and run on real pull requests
    of a test repository. Open: forks, dependencies, and a main that does
    not build (§12, item 14).
-4. **`rave submit`** from hole-style files, with `vibe` as the first client.
+4. **The state of the project, published** (§8.1). Built. Then, in order:
+   claims and **`rave submit`** from hole-style files, with `vibe` as the
+   first client; the ranking of §8.4 in the core; the worker loop; the
+   maintainer's orchestrator.
 5. **Orchestrator adapter**: an open interface as the root goal of a private
    swarm.
 6. **Pilot**: a small verified library, three parties on different harnesses

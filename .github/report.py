@@ -2,6 +2,7 @@
 a sentence for people and the record itself for programs."""
 
 import json
+import os
 import sys
 
 
@@ -15,6 +16,9 @@ def report(path: str) -> str:
         line = f"**rave**: accepted{merged}."
     else:
         line = f"**rave**: refused, `{r.get('code')}`: {r.get('detail', '')}".rstrip(": ") + "."
+    where = os.environ.get("RAVE_STATE_URL")
+    if where:
+        line += f" What is solved and what is open: [the project's state]({where})."
     record = json.dumps(r, indent=2, sort_keys=True).replace("```", "` ` `")
     return f"{line}\n\n<details><summary>record</summary>\n\n```json\n{record}\n```\n\n</details>\n"
 

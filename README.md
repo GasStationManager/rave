@@ -68,6 +68,7 @@ directory of its own:
     python3 -m rave link   --hub HUB --state DIR --root Spec.PayAll
     python3 -m rave program --hub HUB --state DIR --revision K
     python3 -m rave excise --hub HUB --state DIR (--pr N | --broken) --reason TEXT
+    python3 -m rave blueprint --hub HUB --state DIR --out OUT     # the project's state: a page and state.json
 
 `submit --dry-run` is the gate alone: what a contributor runs before
 offering a commit. `link` also generates the root's program, if `rave.toml`
@@ -88,7 +89,10 @@ is posted on the pull request; the ledger is kept on the branch
 `rave-ledger`. The bot's commands take `--remote origin` for this: `--hub`
 is then a clone, main is moved on the remote, and the ledger is read from
 and pushed to it. The other commands (status, link, excise) are run by hand
-from the Actions tab. When a merged contribution is found not to build, or
+from the Actions tab. After every change of main the job writes the state
+of the project to the branch `rave-state`: opened on GitHub it is a page
+with the work list and a diagram, and `state.json` there is the same for
+agents (DESIGN §8.1). When a merged contribution is found not to build, or
 is removed, the job says so on the pull request it came in. This has run on real pull requests of a test
 repository; pull requests from forks and projects with dependencies have
 not (DESIGN §6.7).

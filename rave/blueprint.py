@@ -1,0 +1,284 @@
+"""The state of a project as one document: what its roots are, which
+interfaces are solved, open or refuted, and which contributions connect
+them. It is derived from main and stored nowhere that matters: the same
+main gives the same document. People read it as a page, agents as JSON."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from . import shell
+from .shell import Hub, ShellError, core
+
+SCHEMA = 1
+BOTTOM = "False"
+#: The files a published state consists of.
+FILES = ("state.json", "README.md", "index.html")
+#: Past this many nodes the diagram in `README.md` shows only what is needed.
+DIAGRAM_NODES = 150
+
+
+def path_of(iface: str) -> str:
+    """Where an interface is declared, going by its name."""
+    return iface.replace(".", "/") + ".lean"
+
+
+def doc_of(source: str, iface: str) -> str:
+    """The comment on the declaration of `iface`: the last `/-- -/` before
+    the line that declares it, else the first in the file."""
+    short = re.escape(iface.rsplit(".", 1)[-1])
+    decl = re.search(rf"^.*\b(?:def|structure|abbrev|inductive|class)\s+(?:[\w.]*\.)?{short}\b", source, re.M)
+    docs = [(m.end(), m.group(1)) for m in re.finditer(r"/--(.*?)-/", source, re.S)]
+    before = [d for end, d in docs if decl is None or end <= decl.start()]
+    found = before[-1] if before else (docs[0][1] if docs else "")
+    return " ".join(found.split())
+
+
+def state(bot, repository: str | None = None) -> dict:
+    """The project on main, as the bot reads it."""
+    c = bot.contributions()
+    main, files, cs = c["main"], c["files"], c["contributions"]
+    at = {level: core({"op": "status", "roots": c["roots"], "contributions": cs, "level": level})
+          for level in ("compiled", "verified")}
+    solved = {w["iface"]: w["contrib"] for w in at["compiled"]["witnesses"]}
+    verified = {w["iface"]: w["contrib"] for w in at["verified"]["witnesses"]}
+    refuted, work, dead = at["compiled"]["refuted"], at["compiled"]["open"], set(at["compiled"]["dead"])
+
+    names = list(c["roots"])
+    declared = sorted((int(m.group(1)), m.group(2)) for f in files
+                      if (m := re.fullmatch(r"Iface/P([1-9][0-9]*)/(\w+)\.lean", f)))
+    names += [f"Iface.P{n}.{name}" for n, name in declared]
+    for k in cs:
+        names += [k["provides"], *k["requires"]]
+    names = [n for n in dict.fromkeys(names) if n != BOTTOM]
+
+    interfaces = []
+    for name in names:
+        path = path_of(name) if path_of(name) in files else None
+        source = bot.hub.read(main, path).decode(errors="replace") if path else ""
+        if path is None and name in c["roots"]:
+            # A root need not be in the file its name suggests.
+            short = re.escape(name.rsplit(".", 1)[-1])
+            for f in files:
+                if f.startswith("Spec/") and f.endswith(".lean"):
+                    text = bot.hub.read(main, f).decode(errors="replace")
+                    if re.search(rf"\b(?:def|structure|abbrev|inductive|class)\s+(?:[\w.]*\.)?{short}\b", text):
+                        path, source = f, text
+                        break
+        m = re.fullmatch(r"Iface\.P([1-9][0-9]*)\.\w+", name)
+        gives = [k for k in cs if k["provides"] == name]
+        interfaces.append({
+            "name": name, "root": name in c["roots"], "pr": int(m.group(1)) if m else None,
+            "path": path, "doc": doc_of(source, name), "source": source,
+            "state": ("verified" if name in verified else "solved" if name in solved else
+                      "refuted" if name in refuted else "open" if name in work else "idle"),
+            "solved_by": solved.get(name), "verified_by": verified.get(name),
+            "fills": [k["id"] for k in gives if not k["requires"]],
+            "plans": [k["id"] for k in gives if k["requires"]],
+            "refuted_by": [k["id"] for k in cs if k["provides"] == BOTTOM and k["requires"] == [name]],
+            "required_by": [k["id"] for k in cs if name in k["requires"] and k["provides"] != BOTTOM],
+        })
+
+    contributions = [{
+        "id": k["id"], "author": bot.author_of(k["id"]),
+        "kind": "refutation" if k["provides"] == BOTTOM else "plan" if k["requires"] else "fill",
+        "provides": k["provides"], "requires": k["requires"], "imports": k["imports"],
+        "verified": k["verified"], "dead": k["id"] in dead,
+        "path": f"Contrib/P{k['id']}.lean",
+    } for k in sorted(cs, key=lambda k: k["id"])]
+
+    links = []
+    for f in files:
+        if (m := re.fullmatch(r"Link/R([1-9][0-9]*)\.lean", f)):
+            text = bot.hub.read(main, f).decode(errors="replace")
+            root = re.findall(r"^def term : (.+?) :=", text, re.M)
+            links.append({"revision": int(m.group(1)), "root": root[-1] if root else None, "path": f,
+                          "verified": f"verified/R{m.group(1)}.json" in files})
+    return {
+        "schema": SCHEMA, "repository": repository, "main": main, "roots": c["roots"],
+        "interfaces": interfaces, "contributions": contributions, "work": work,
+        "links": sorted(links, key=lambda l: l["revision"]),
+        "broken": {"prs": c["broken"]["removed"], "modules": c["broken"]["modules"]},
+        "unreadable": c["refused"], "alarm": at["compiled"]["alarm"],
+    }
+
+
+# ---- for people ------------------------------------------------------------
+
+#: How a state is shown: a mark and a word, so that it never rests on colour.
+SHOWN = {"verified": ("✔", "verified"), "solved": ("✓", "solved"), "open": ("○", "open"),
+         "refuted": ("✗", "refuted"), "idle": ("·", "not needed")}
+
+
+def _url(s: dict, path: str | None) -> str | None:
+    return f"https://github.com/{s['repository']}/blob/{s['main']}/{path}" if s["repository"] and path else None
+
+
+def _pr(s: dict, n: int) -> str:
+    return f"[#{n}](https://github.com/{s['repository']}/pull/{n})" if s["repository"] else f"P{n}"
+
+
+def _name(s: dict, i: dict) -> str:
+    url = _url(s, i["path"])
+    return f"[`{i['name']}`]({url})" if url else f"`{i['name']}`"
+
+
+def _cell(text: str) -> str:
+    return text.replace("|", "\\|").replace("\n", " ")
+
+
+def diagram(s: dict) -> str:
+    """The project as a Mermaid flowchart: an interface points to each plan
+    for it, and a plan to what it requires."""
+    ifaces = s["interfaces"]
+    plans = [k for k in s["contributions"] if k["kind"] == "plan"]
+    cut = len(ifaces) + len(plans) > DIAGRAM_NODES
+    if cut:
+        ifaces = [i for i in ifaces if i["root"] or i["state"] == "open"]
+        kept = {i["name"] for i in ifaces}
+        plans = [k for k in plans if k["provides"] in kept and not k["dead"]]
+    shown = {i["name"]: f"i{n}" for n, i in enumerate(ifaces)}
+    lines = ["flowchart TD"]
+    for i in ifaces:
+        mark, word = SHOWN[i["state"]]
+        by = f" by P{i['solved_by']}" if i["solved_by"] else ""
+        label = f"{'ROOT ' if i['root'] else ''}{i['name']}<br/>{mark} {word}{by}"
+        lines.append(f'  {shown[i["name"]]}["{label}"]:::{i["state"]}')
+    for k in plans:
+        lines.append(f'  p{k["id"]}(("P{k["id"]}{" dead" if k["dead"] else ""}")):::plan')
+        if k["provides"] in shown:
+            lines.append(f'  {shown[k["provides"]]} --> p{k["id"]}')
+        lines += [f'  p{k["id"]} --> {shown[r]}' for r in dict.fromkeys(k["requires"]) if r in shown]
+    lines += [
+        "  classDef verified fill:#0aac23,stroke:#0aac23,color:#ffffff",
+        "  classDef solved fill:#ffffff,stroke:#0aac23,stroke-width:3px,color:#191919",
+        "  classDef open fill:#fbb315,stroke:#fbb315,color:#0b0b0b",
+        "  classDef refuted fill:#dc3c3d,stroke:#dc3c3d,color:#ffffff",
+        "  classDef idle fill:#ffffff,stroke:#9c9c9c,stroke-dasharray:4 3,color:#666666",
+        "  classDef plan fill:#ffffff,stroke:#666666,color:#191919",
+    ]
+    note = ("\n\nThe project is too large for one diagram: this one shows the roots, the open "
+            "interfaces and the live plans for them. `index.html` shows everything.") if cut else ""
+    return "```mermaid\n" + "\n".join(lines) + "\n```" + note
+
+
+def markdown(s: dict) -> str:
+    """The state as a page the hosting service renders as it is."""
+    by_name = {i["name"]: i for i in s["interfaces"]}
+    by_id = {k["id"]: k for k in s["contributions"]}
+    roots = [by_name[r] for r in s["roots"] if r in by_name]
+    count = lambda st: sum(1 for i in s["interfaces"] if i["state"] == st)
+    title = s["repository"] or "the project"
+    out = [f"# Blueprint of {title}", "",
+           f"Main at `{s['main'][:12]}`. Written by the rave bot from main; do not edit. "
+           "The same data for programs is in [`state.json`](state.json), and "
+           "[`index.html`](index.html) is this page with a diagram to click through.", ""]
+    if s["alarm"]:
+        out += ["> **ALARM.** `False` is derivable from the merged contributions. Nothing below can be relied on.", ""]
+    done = sum(1 for r in roots if r["state"] in ("solved", "verified"))
+    out += [f"**{done} of {len(roots)} roots solved** ({sum(1 for r in roots if r['state'] == 'verified')} verified). "
+            f"Interfaces: {count('verified')} verified, {count('solved')} solved, {count('open')} open, "
+            f"{count('refuted')} refuted, {count('idle')} not needed. "
+            f"{len(s['contributions'])} contributions.", ""]
+
+    out += ["## Open: what can be worked on", ""]
+    if s["work"]:
+        out += ["Each of these is needed for a root and has no solution yet. A solution is a pull request "
+                "adding `Contrib/P<n>.lean` with a term of the interface's type, either directly or from "
+                "new, smaller interfaces it declares.", "",
+                "| interface | what it asks for | needed by | plans so far |", "|---|---|---|---|"]
+        for name in s["work"]:
+            i = by_name[name]
+            need = "a root" if i["root"] else ", ".join(_pr(s, n) for n in i["required_by"] if not by_id[n]["dead"])
+            plans = ", ".join(_pr(s, n) + (" (dead)" if by_id[n]["dead"] else "") for n in i["plans"]) or "none"
+            out.append(f"| {_name(s, i)} | {_cell(i['doc']) or '(no comment)'} | {need} | {plans} |")
+    else:
+        out.append("Nothing is open.")
+    out += ["", "## Diagram", "",
+            "A box is an interface, a circle a plan. An interface is solved by any one fill or plan; "
+            "a plan needs everything it points to.", "", diagram(s), ""]
+
+    out += ["## Roots", "", "| root | state | how |", "|---|---|---|"]
+    links = {l["root"]: l for l in s["links"]}
+    for r in roots:
+        how = f"by {_pr(s, r['solved_by'])}" if r["solved_by"] else ""
+        if r["name"] in links:
+            l = links[r["name"]]
+            how += f", linked as R{l['revision']}" + (" and judged" if l["verified"] else "")
+        out.append(f"| {_name(s, r)} | {' '.join(SHOWN[r['state']])} | {how} |")
+
+    rest = [i for i in s["interfaces"] if not i["root"]]
+    if rest:
+        out += ["", "## Interfaces", "", "| interface | state | solved by | plans | required by |", "|---|---|---|---|---|"]
+        for i in rest:
+            out.append(f"| {_name(s, i)} | {' '.join(SHOWN[i['state']])} | "
+                       f"{_pr(s, i['solved_by']) if i['solved_by'] else ''} | "
+                       f"{', '.join(_pr(s, n) for n in i['plans'])} | "
+                       f"{', '.join(_pr(s, n) for n in i['required_by'])} |")
+    if s["contributions"]:
+        out += ["", "## Contributions", "", "| | from | kind | provides | requires | |", "|---|---|---|---|---|---|"]
+        for k in s["contributions"]:
+            notes = [w for w, yes in (("verified", k["verified"]), ("dead", k["dead"])) if yes]
+            out.append(f"| {_pr(s, k['id'])} | {k['author'] or ''} | {k['kind']} | `{k['provides']}` | "
+                       f"{', '.join(f'`{r}`' for r in k['requires'])} | {', '.join(notes)} |")
+    if s["broken"]["prs"]:
+        out += ["", "## Broken", "", "These no longer build and count for nothing: "
+                + ", ".join(_pr(s, n) for n in s["broken"]["prs"]) + "."]
+    return "\n".join(out) + "\n"
+
+
+def page(s: dict) -> str:
+    """The state as one HTML file with nothing to fetch."""
+    template = (Path(__file__).parent / "blueprint.html").read_text()
+    data = json.dumps(s, sort_keys=True).replace("</", "<\\/")
+    return template.replace("/*STATE*/null", data)
+
+
+def render(s: dict) -> dict[str, str]:
+    """The files of a published state."""
+    return {"state.json": json.dumps(s, indent=1, sort_keys=True) + "\n",
+            "README.md": markdown(s), "index.html": page(s)}
+
+
+def write(s: dict, dir: Path) -> None:
+    dir.mkdir(parents=True, exist_ok=True)
+    for name, text in render(s).items():
+        (dir / name).write_text(text)
+
+
+def publish(hub: Hub, s: dict, ref: str = "refs/heads/rave-state", attempts: int = 5) -> str | None:
+    """Put the state on a branch of its own, which holds only these files
+    and shares no history with main. The branch is moved only forward along
+    main: a state for a main that the branch's state already includes is not
+    written. Returns the commit, or `None` if nothing was to be written."""
+    files = {name: text.encode() for name, text in render(s).items()}
+    for _ in range(attempts):
+        tip = Hub.rev(hub, ref) if _fetch(hub, ref) else None
+        if tip:
+            held = {n: hub.read(tip, n) for n in hub.files(tip) if n in files}
+            if held == files:
+                return None
+            try:
+                old = json.loads(held.get("state.json", b"{}")).get("main")
+            except ValueError:
+                old = None
+            if old and old != s["main"] and hub.git("merge-base", "--is-ancestor", s["main"], old,
+                                                    check=False).returncode == 0:
+                return None
+        tree = hub.edit_tree(None, files, [])
+        commit = hub.commit_tree(tree, [tip] if tip else [], f"state of {s['main'][:12]}")
+        if hub.cas(ref, commit, tip or _absent(hub)):
+            return commit
+    raise ShellError(f"the state could not be put on {ref} in {attempts} attempts")
+
+
+def _fetch(hub: Hub, ref: str) -> bool:
+    if hasattr(hub, "fetch"):
+        return hub.fetch(ref)
+    return hub.git("rev-parse", "--verify", "--quiet", ref, check=False).returncode == 0
+
+
+def _absent(hub: Hub) -> str:
+    return "" if hasattr(hub, "fetch") else "0" * 40
