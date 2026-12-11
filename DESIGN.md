@@ -1244,6 +1244,18 @@ Each has a proposed default for version 1.
     link's Lean file is not a concern: over 1,000 contributions it
     elaborates in 1.4 s.
 
+14. A contribution whose build depends on where or when it runs. Building
+    a file runs its code, and that code can look at the machine or the
+    clock. One of the test pull requests of §6.7 built only where a certain
+    directory exists; the gate's runner had it, so it was merged, and main
+    then did not build on a machine without it. A file that stops building
+    after a date would do the same to every machine. Kept builds hide this
+    until they are gone. And the bot's remedy does not work then: excision
+    reads the contributions off a build of main, so it fails with main.
+    Needed: excision, and a gate, that go on when some contribution does
+    not build, treating it as broken instead of treating main as broken.
+    Not built.
+
 Decided: contribution files may import each other (§4.6); a contribution's id
 is its PR number, and an interface's is its PR number and name (§4.4); the
 ledger is kept outside the project repository (§9), verification records
@@ -1258,18 +1270,6 @@ source in a build that cannot be interfered with, by restricting what
 contribution files may import and refusing every command that runs code
 before anything is elaborated. It would have split each contribution into a
 restricted code file and a proof file, and is not needed.
-
-14. A contribution whose build depends on where or when it runs. Building
-    a file runs its code, and that code can look at the machine or the
-    clock. One of the test pull requests of §6.7 built only where a certain
-    directory exists; the gate's runner had it, so it was merged, and main
-    then did not build on a machine without it. A file that stops building
-    after a date would do the same to every machine. Kept builds hide this
-    until they are gone. And the bot's remedy does not work then: excision
-    reads the contributions off a build of main, so it fails with main.
-    Needed: excision, and a gate, that go on when some contribution does
-    not build, treating it as broken instead of treating main as broken.
-    Not built.
 
 ## 13. Implementation
 
