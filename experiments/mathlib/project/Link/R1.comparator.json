@@ -1,0 +1,1 @@
+{"challenge_module": "Link.C1", "solution_module": "Link.R1", "theorem_names": [], "definition_names": ["Link.R1.term"], "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"]}

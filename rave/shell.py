@@ -259,7 +259,7 @@ def generate(tdir: Path, out: Path, imports: list[str], term: str, root: str, ru
         return {"ok": False, "reason": "no program could be generated", "detail": report.get("error", text)[-2000:]}
     linked = [m for m in report["modules"] if ours(m)]
     if linked:
-        rc, log = run_bounded(["lake", "build", *[f"{m}:c.o.export" for m in linked]], tdir, timeout)
+        rc, log = run_bounded(["lake", "build", *[f"+{m}:c.o.export" for m in linked]], tdir, timeout)
         if rc != 0:
             return {"ok": False, "reason": "the trusted modules do not compile to code", "detail": log[-2000:]}
     objects = [obj(m) for m in linked]

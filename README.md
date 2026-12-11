@@ -41,6 +41,7 @@ whose plan mode is the same idea in hole form.
 | `tests/` | a toy project and its scripted contributors |
 | `examples/lean/` | the small Lean files behind the design's measured claims |
 | `experiments/codegen/` | an earlier experiment on generating code apart from the build, replaced by `rave-gen` |
+| `experiments/mathlib/` | programs for a project that depends on Mathlib, driven by hand; the bot does not handle dependencies yet |
 
 ## Running it
 

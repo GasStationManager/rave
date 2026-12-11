@@ -912,6 +912,17 @@ roots (`tests/`, 21 tests, about seven minutes):
 - Three ways to make compiled code differ from the checked definition, on
   plain Lean files outside the gate (`examples/lean/UnsafeTwin.lean`,
   `TamperCompiled.lean`, `iotamper/`). These are what §6.6 answers.
+- A project that depends on Mathlib (`experiments/mathlib/`, outside the
+  bot): four linked roots, among them code that calls Mathlib's functions,
+  a proof by `simp` and `ring`, and a module that imports all of Mathlib
+  and computes with a range of its types. For each the judge accepts the
+  export (11 to 36 MB, 14 to 34 s under `--paranoid`), and the program is
+  generated, linked with Mathlib's code and runs: the last prints the same
+  18 lines as an ordinary build. A program is 139 to 171 MB and takes one
+  and a half to three minutes the first time, when the C of every Mathlib
+  module in scope is compiled, and 5 to 15 s after. With `import Mathlib`
+  alone a contributed file replaces its own function's stored code; the
+  ordinary build prints 42, the program 1.
 - An earlier experiment with Lean's separate code generator
   (`experiments/codegen/`), which the generator of §6.6 replaced.
 
@@ -919,10 +930,10 @@ Not tested: a real hosting service or CI; a sandbox for the gate's own build
 (Comparator brings its own); the strong tier per PR; interface tests; claims;
 nested plans (a plan applied to a plan) for specialization; frame conditions
 across an abstract callee; exception-heavy monad stacks in bundle form; a
-project with dependencies beyond `Std`, and so a program linked with a
-dependency's object files (the lookup is written and has never run); a
-program of realistic size (the largest generated has 197 definitions; time
-and memory for the text of a root that reaches much of Mathlib are unknown);
+project with dependencies beyond `Std` run through the bot (§12 item 9);
+a program of realistic size (the largest generated has 197 definitions) and
+a proof that reaches far into Mathlib (the largest export has 8,100
+declarations);
 how fast generated programs are without the contributed inlining and
 specialization attributes. The alarm is exercised only on generated data: producing it
 for real needs an inconsistency.
@@ -954,6 +965,15 @@ Each has a proposed default for version 1.
    `@[specialize]`, instance priorities) do not reach the generated program
    (§6.6). Carrying them over would mean deciding, for each, that it cannot
    change results. Default: leave them out until a program is too slow.
+9. Dependencies in the bot. The bot makes each tree from a plain export of
+   main, so a project that requires Mathlib would fetch and build it for
+   every pull request. Proposed: the operator prepares the dependencies
+   once, for the project's pinned manifest; the tree without contributed
+   code keeps them as its own files and its builds of their object code;
+   every tree where contributed code is built sees them read-only, which
+   makes a sandbox (`bwrap`) a requirement for such a project and not an
+   option. Also open: a program links every module in scope (171 MB with
+   all of Mathlib), not only those it reaches.
 
 Decided: contribution files may import each other (§4.6); a contribution's id
 is its PR number, and an interface's is its PR number and name (§4.4); the
