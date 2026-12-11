@@ -1,0 +1,57 @@
+# Builds rave and runs its tests on a GitHub-hosted runner. The tests run the
+# gate, the strong tier and program generation on a toy project, so this also
+# says whether a hosted runner can do what a project's gate needs: Lean, and a
+# sandbox (bwrap) for builds of contributed code.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Runner
+        run: |
+          . /etc/os-release
+          echo "::notice title=runner::$PRETTY_NAME, kernel $(uname -r), $(nproc) cores, $(free -g | awk '/Mem/{print $2}') GB, disk free $(df -BG --output=avail / | tail -1 | tr -d ' ')"
+
+      - name: Sandbox
+        run: sh .github/sandbox.sh
+
+      - name: Lean
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: |
+          start=$(date +%s)
+          lake build
+          echo "::notice title=build::rave built in $(( $(date +%s) - start )) s"
+
+      - name: Self-check
+        run: python3 -m rave selfcheck -n 3000 --seed 7 | tail -1
+
+      - name: Tests
+        run: |
+          start=$(date +%s)
+          cd tests
+          python3 -m unittest discover -s . 2>&1 | tee ../tests.log | tail -40
+          status=${PIPESTATUS[0]}
+          echo "::notice title=tests::$(grep -E '^(Ran|OK|FAILED)' ../tests.log | tr '\n' ' ') in $(( $(date +%s) - start )) s"
+          exit $status
