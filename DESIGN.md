@@ -1086,11 +1086,36 @@ that, if at all.
 
 ### 8.2 Claims
 
-Claims are advisory. A draft PR says "working on this" and expires after
-`claim_ttl_hours` without a push. It is the same draft PR that gives the
-contribution its id (§4.4), so claiming costs nothing extra. A claim never blocks: a
-valid contribution from anyone merges. A claim that blocked would invite
-squatting, and with alternatives allowed there is nothing for it to protect.
+Claims are advisory. A claim is an open pull request whose description or
+title has a line `Claims: <interface>`; a draft is enough, and a draft may
+be empty. It is the same pull request that gives the contribution its id
+(§4.4), so claiming costs nothing extra: open the draft, read its number
+`n`, push `Contrib/P<n>.lean`, mark it ready for review. A draft is not
+gated. A claim never blocks: a valid contribution from anyone merges. A
+claim that blocked would invite squatting, and with alternatives allowed
+there is nothing for it to protect.
+
+A claim lapses when nothing has happened on its pull request (a push, a
+comment, an edit) for `claim_ttl_hours`, which a project sets under
+`[coordination]` in `rave.toml`; the default is 72. Something happening
+later makes it stand again. A pull request already on main claims nothing.
+
+Built as part of the state (§8.1): the job lists the open pull requests,
+and each interface in `state.json` carries its claims (pull request,
+account, whether a draft, when last touched, whether lapsed). The page
+shows them on the work list and marks an open interface with a standing
+claim. The state is written again when a draft appears or moves, when a
+pull request's description changes and when one is closed; a claim that
+lapses with no such event is seen at the next run, at the latest the daily
+one. Claims are read off text anyone can write: only a name that is an
+interface on main counts, and nothing but the display uses them. The gate,
+the status and the work list are the same with and without them. The
+ledger gets `claim` once per pull request and interface, and
+`claim_expired` each time it lapses.
+
+Two jobs that list the pull requests at nearly the same time may write the
+state in either order, so the older list can be the one that stays until
+the next run.
 
 Duplicates (a second fill of a solved interface) are accepted by default,
 because alternatives are useful at link time. A project can turn this off.
@@ -1105,10 +1130,35 @@ because alternatives are useful at link time. A project can turn this off.
   the compile tier, run locally, as its check. The project never reads the
   swarm's internal state; a PR is the only thing that crosses. A search that
   stops with holes left can submit what it has as a plan.
-- **`rave submit`** (to build): takes a file with tagged holes, turns each
-  hole into a parameter over a named interface (adding `Iface/` files for new
-  ones, and naming spec hypotheses for `vcgen`), runs the compile tier, and
-  opens the PR.
+- **The contributor's commands.** Four commands, run in a clone of the
+  project, cover the path from the work list to the gate:
+  - `work` prints what is open: each interface's comment, where it is
+    declared, the plans tried, who has claimed it. It reads the published
+    state if that is of the remote's main, and otherwise works the state out
+    in the clone.
+  - `claim <interface>` pushes a branch with nothing new on it, opens a
+    draft pull request with the claiming line, and writes the file to start
+    from, `Contrib/P<n>.lean`, with the import and the type in place. With
+    `--needs A B` it starts a plan: an interface file for each name and a
+    `term` that takes them as arguments.
+  - `check` runs the gate in the clone on the contribution's files added to
+    the remote's main, and prints the decision the project's gate would
+    give. Nothing is sent.
+  - `send` checks, pushes the files to the pull request's branch and marks
+    it ready for review, which is when the project's gate looks at it.
+
+  None of this is trusted by the project, and the gate decides as for any
+  pull request. The clone's branches, index and checked-out files are not
+  touched, except that `claim` writes the starting files where there are
+  none: commits are made without a checkout, the remote's main is kept in
+  a ref of the tool's own, and builds are under `.git/rave`. A worker's
+  loop (§8.4) is these four commands around whatever writes the term.
+- **From hole-style files** (to build): take a file whose holes are
+  declarations with `sorry` or `by vibe` as their body, as `vibe`'s plan
+  mode leaves it, and turn each into an interface file and an argument of
+  `term` (naming spec hypotheses for `vcgen`). A helper that uses a hole
+  has to be given the hole as an argument, which the text of a hole-style
+  file does not do, so this is more than a change of one line per hole.
 
 ### 8.4 Ranking, guidance and a pool of workers
 
@@ -1168,7 +1218,7 @@ altered record shows. By kind:
 | `contribution_merged` | provides, requires, imports, file hash, gate result (tier, tool versions, toolchain) |
 | `contribution_rejected` | reason class (scope, banned token, compile, type shape, axioms, tests, timeout, strong check), file hash |
 | `pr_opened` | file hashes at open |
-| `claim`, `claim_expired` | interface |
+| `claim`, `claim_expired` | the pull request and its account, the interface, when the pull request was last touched |
 | `verified` | the terms covered, tool versions |
 | `excised` | what was asked for, every pull request removed and its account, the paths, the reason |
 | `broken` | a merged pull request first seen not to build: its modules, the commit, the broken pull requests it imports, the end of the build log (§6.8) |
@@ -1225,7 +1275,7 @@ function defined by well-founded recursion, derived from its checked term,
 compiled and run (§12, item 6).
 
 Build-order steps 1 and 2 (§14), on Lean v4.36.0, a toy project with four
-roots (`tests/`, 56 tests, about fifteen minutes; two more are skipped unless
+roots (`tests/`, 62 tests, about fifteen minutes; two more are skipped unless
 asked for):
 
 - The core's checks (§13.3) on 3,000 generated projects and 6,000 generated
@@ -1356,15 +1406,31 @@ asked for):
   the page's embedded data equal to `state.json`; the branch created,
   left alone when nothing changed, moved on after a merge (which turns an
   interface from open to not needed), and not put back by an older state;
-  the command run as a job against a remote. The page was looked at in a
-  browser, light and dark; no test opens it.
+  the command run as a job against a remote. Claims (§8.2): read from a
+  description or a title, several in one pull request, a quoted or listed
+  line; a name that is no interface, a line with more after the name, a
+  pull request already on main and one with no readable date claim
+  nothing; lapsed by the project's own number of hours; the state the
+  same but for the claims; the ledger entries written once, and only by
+  the run that publishes. The page was looked at in a browser, light and
+  dark; no test opens it.
+- The contributor's commands (`tests/test_contribute.py`, §8.3), in a
+  clone whose remote is the test project and with a stand-in for the
+  hosting service's command: the work list, computed in the clone and
+  read from the published state; a claim (the branch, the request for a
+  draft pull request, the starting file); the starting file refused and
+  not sent; the finished one accepted in the clone, pushed as the
+  contributor's commit and marked ready, then accepted and merged by the
+  project's bot; a plan's starting files; existing files not overwritten;
+  the clone's branches, HEAD and index unchanged; and what is refused
+  outright. Against a real hosting service: §6.7.
 - An earlier experiment with Lean's separate code generator
   (`experiments/codegen/`), which the generator of §6.6 replaced.
 
 Not tested: pull requests on a real hosting service (the bot's hub is a
 local repository; only rave's own tests have run on a hosted runner); a
 sandbox for the gate's own build
-(Comparator brings its own); the strong tier per PR; interface tests; claims;
+(Comparator brings its own); the strong tier per PR; interface tests;
 nested plans (a plan applied to a plan) for specialization; frame conditions
 across an abstract callee; exception-heavy monad stacks in bundle form;
 a program of realistic size (the largest generated has 197 definitions) and
@@ -1650,10 +1716,11 @@ the Lean kernel and compiler, the strong-tier tools, GitHub.
 3. **The bot as a CI job** (§6.7). Built, and run on real pull requests
    of a test repository. Open: forks, dependencies, and a main that does
    not build (§12, item 14).
-4. **The state of the project, published** (§8.1). Built. Then, in order:
-   claims and **`rave submit`** from hole-style files, with `vibe` as the
-   first client; the ranking of §8.4 in the core; the worker loop; the
-   maintainer's orchestrator.
+4. **The state of the project, published** (§8.1), with claims (§8.2)
+   and the contributor's commands (§8.3). Built. Then, in order: the
+   ranking of §8.4 in the core; the worker loop; the maintainer's
+   orchestrator. Contributions from hole-style files, with `vibe` as the
+   first client, when a party needs them.
 5. **Orchestrator adapter**: an open interface as the root goal of a private
    swarm.
 6. **Pilot**: a small verified library, three parties on different harnesses

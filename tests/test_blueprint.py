@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 import unittest.mock
+from datetime import datetime, timezone
 from pathlib import Path
 
 from support import make_project, offer
@@ -143,6 +144,99 @@ class Blueprint(unittest.TestCase):
             self.assertEqual(rave(args), 0)
         self.assertIn("state-of-job is up to date", out.getvalue())
         self.assertEqual(self.hub.rev("refs/heads/state-of-job"), there)
+
+    def test_5_claims(self):
+        # A claim is a line in an open pull request's description or title.
+        bot, seed = self.bot, f"Iface.P{self.seed}.Seed"
+        hour = 3600.0
+        t0 = 1_800_000_000.0
+
+        def pull(n, user, body="", title="work", draft=True, age=0.0):
+            at = datetime.fromtimestamp(t0 - age * hour, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            return {"number": n, "user": user, "title": title, "body": body, "draft": draft, "updated_at": at}
+
+        pulls = [
+            pull(101, "heidi", "I will try this.\r\nClaims: Spec.MaxSpec\r\n"),
+            pull(102, "ivan", "- claims: `Spec.Report`\n- Claims: Spec.MaxSpec", draft=False),
+            pull(103, "judy", "Claims: Spec.Report", age=80),                    # nothing for 80 hours
+            pull(104, "mallory", "Claims: Spec.Nothing\nIt claims: Spec.Report is easy\nClaims: Spec.Report today"),
+            pull(105, "niaj", None, title="Claims: Spec.Report"),
+            pull(self.fill, "bob", "Claims: Spec.MaxSpec"),                     # already on main
+            {"number": 106, "user": "olivia", "title": "Claims: Spec.Report", "updated_at": "some time"},
+        ]
+        s = blueprint.state(bot, "someone/project", pulls, now=t0)
+        got = [(c["pr"], c["author"], c["interface"], c["draft"], c["expired"]) for c in s["claims"]]
+        self.assertEqual(got, [
+            (101, "heidi", "Spec.MaxSpec", True, False),
+            (102, "ivan", "Spec.Report", False, False), (102, "ivan", "Spec.MaxSpec", False, False),
+            (103, "judy", "Spec.Report", True, True),
+            (105, "niaj", "Spec.Report", True, False)])
+        i = {x["name"]: x for x in s["interfaces"]}
+        self.assertEqual([c["pr"] for c in i["Spec.MaxSpec"]["claims"]], [101, 102])
+        self.assertEqual([(c["pr"], c["expired"]) for c in i["Spec.Report"]["claims"]],
+                         [(102, False), (103, True), (105, False)])
+        self.assertNotIn("interface", i["Spec.Report"]["claims"][0])
+        self.assertEqual(s["claim_ttl_hours"], 72)
+        # A claim changes nothing but what is shown: the same work list, the same states.
+        bare = blueprint.state(bot, "someone/project")
+        self.assertIsNone(bare["claims"])
+        self.assertEqual(s["work"], bare["work"])
+        self.assertEqual({k: v for k, v in s.items() if k not in ("claims", "interfaces")},
+                         {k: v for k, v in bare.items() if k not in ("claims", "interfaces")})
+        self.assertEqual([{**x, "claims": []} for x in s["interfaces"]], bare["interfaces"])
+        files = blueprint.render(s)
+        self.assertEqual(json.loads(files["state.json"]), s)
+        md = files["README.md"]
+        self.assertIn("[#103](https://github.com/someone/project/pull/103) judy (lapsed)", md)
+        self.assertIn("Spec.MaxSpec<br/>○ open, claimed", md)
+        self.assertIn("Claims: <interface>", md)
+        self.assertNotIn("were not read", md)
+        self.assertIn("Claims were not read", blueprint.markdown(bare))
+        self.assertNotIn("claimed", blueprint.diagram(bare))
+        # An interface with only a lapsed claim is not shown as claimed.
+        late = blueprint.state(bot, None, pulls, now=t0 + 100 * hour)
+        self.assertTrue(all(c["expired"] for c in late["claims"]))
+        self.assertNotIn("claimed", blueprint.diagram(late))
+        # The project says how long a claim stands.
+        real = type(bot.hub).config
+        with unittest.mock.patch.object(type(bot.hub), "config",
+                                        lambda *a: {**real(*a), "coordination": {"claim_ttl_hours": 100}}):
+            long = blueprint.state(bot, None, pulls, now=t0)
+        self.assertEqual((long["claim_ttl_hours"], [c["expired"] for c in long["claims"]]), (100, [False] * 5))
+        # The ledger: each claim once, and that it lapsed once.
+        before = len(bot.ledger())
+        blueprint.note_claims(bot, s)
+        blueprint.note_claims(bot, s)
+        new = [(e["event"], e["pr"], e["author"], e["interface"]) for e in bot.ledger()[before:]]
+        self.assertEqual(new, [
+            ("claim", 101, "heidi", "Spec.MaxSpec"), ("claim", 102, "ivan", "Spec.Report"),
+            ("claim", 102, "ivan", "Spec.MaxSpec"), ("claim", 103, "judy", "Spec.Report"),
+            ("claim_expired", 103, "judy", "Spec.Report"), ("claim", 105, "niaj", "Spec.Report")])
+        blueprint.note_claims(bot, late)
+        self.assertEqual([(e["event"], e["pr"]) for e in bot.ledger()[before + 6:]],
+                         [("claim_expired", 101), ("claim_expired", 102), ("claim_expired", 102), ("claim_expired", 105)])
+        blueprint.note_claims(bot, bare)    # claims not read: nothing to say
+        self.assertEqual(len(bot.ledger()), before + 10)
+
+    def test_6_claims_from_a_job(self):
+        job = self.tmp / "job6"
+        subprocess.run(["git", "clone", "-q", str(self.hub.path), str(job / "repo")], check=True)
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (job / "pulls.jsonl").write_text(json.dumps(
+            {"number": 201, "user": "peggy", "title": "t", "body": "Claims: Spec.Report", "draft": True,
+             "updated_at": now}) + "\n")
+        args = ["blueprint", "--hub", str(job / "repo"), "--state", str(job / "state"), "--remote", "origin",
+                "--state-branch", "state-of-claims", "--pulls", str(job / "pulls.jsonl")]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(rave(args), 0)                    # only reading: nothing recorded
+            self.assertEqual(rave(args + ["--publish"]), 0)
+            self.assertEqual(rave(args + ["--publish"]), 0)
+        there = json.loads(self.hub.read(self.hub.rev("refs/heads/state-of-claims"), "state.json"))
+        self.assertEqual([(c["pr"], c["author"], c["interface"]) for c in there["claims"]],
+                         [(201, "peggy", "Spec.Report")])
+        entries = [json.loads(l) for l in self.hub.read(self.hub.rev("refs/heads/rave-ledger"), "ledger.jsonl").splitlines()]
+        self.assertEqual([(e["pr"], e["interface"]) for e in entries if e["event"] == "claim" and e["pr"] == 201],
+                         [(201, "Spec.Report")])
 
 
 if __name__ == "__main__":

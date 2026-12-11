@@ -5,11 +5,11 @@
 # and are built only inside the sandbox, which has no network, none of the
 # job's environment and none of its files but the tree being built.
 name: rave
-description: Gate a pull request of a rave project and merge it if accepted; link a root; excise a contribution; print the status.
+description: Gate a pull request of a rave project and merge it if accepted; link a root; excise a contribution; print the status; publish the state.
 
 inputs:
   command:
-    description: gate, link, excise or status
+    description: gate, link, excise, status or state (publish the project's state and nothing else)
     default: gate
   hub:
     description: A clone of the project whose remote `origin` is the shared repository
@@ -100,6 +100,17 @@ runs:
         key: rave-state-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}-${{ inputs.pr }}
         restore-keys: rave-state-
 
+    # Claims are read off the open pull requests (a draft with a line
+    # "Claims: <interface>"). Without the list the state says they were not read.
+    - name: Open pull requests
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+      run: |
+        gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" \
+          --jq '.[] | {number, draft, title, body, user: .user.login, updated_at} | tojson' \
+          > "$RUNNER_TEMP/rave-pulls.jsonl" || rm -f "$RUNNER_TEMP/rave-pulls.jsonl"
+
     - name: Run
       id: run
       shell: bash
@@ -144,13 +155,18 @@ runs:
             python3 -m rave status "${bot[@]}" --level "$LEVEL" | tee -a "$GITHUB_STEP_SUMMARY"; rc=${PIPESTATUS[0]}
             decision=ok
             ;;
+          state)
+            rc=0; decision=ok
+            ;;
           *) echo "unknown command: $COMMAND"; exit 2 ;;
         esac
         echo "decision=$decision" >> "$GITHUB_OUTPUT"
         # The state of the project, for people and agents: after anything that may have moved main.
         if [ $rc -eq 0 ] && [ -n "$STATE_BRANCH" ] && { [ "$COMMAND" != gate ] || [ "$decision" = accept ]; }; then
+          pulls="$RUNNER_TEMP/rave-pulls.jsonl"; [ -f "$pulls" ] || pulls=
           python3 -m rave blueprint "${bot[@]}" --publish --state-branch "$STATE_BRANCH" --repository "$GITHUB_REPOSITORY" \
-            > "$RUNNER_TEMP/rave-blueprint.md" || echo "::warning::the state of the project could not be published"
+            ${pulls:+--pulls "$pulls"} > "$RUNNER_TEMP/rave-blueprint.md" \
+            || echo "::warning::the state of the project could not be published"
         fi
         # Keep the builds of the newest commits only.
         ls -t "$state/cache" 2>/dev/null | tail -n +4 | while read -r c; do

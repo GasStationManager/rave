@@ -68,7 +68,7 @@ directory of its own:
     python3 -m rave link   --hub HUB --state DIR --root Spec.PayAll
     python3 -m rave program --hub HUB --state DIR --revision K
     python3 -m rave excise --hub HUB --state DIR (--pr N | --broken) --reason TEXT
-    python3 -m rave blueprint --hub HUB --state DIR --out OUT     # the project's state: a page and state.json
+    python3 -m rave blueprint --hub HUB --state DIR --out OUT [--pulls FILE]    # the project's state: a page and state.json
 
 `submit --dry-run` is the gate alone: what a contributor runs before
 offering a commit. `link` also generates the root's program, if `rave.toml`
@@ -92,10 +92,26 @@ and pushed to it. The other commands (status, link, excise) are run by hand
 from the Actions tab. After every change of main the job writes the state
 of the project to the branch `rave-state`: opened on GitHub it is a page
 with the work list and a diagram, and `state.json` there is the same for
-agents (DESIGN §8.1). When a merged contribution is found not to build, or
+agents (DESIGN §8.1). To say that an interface is being worked on, open a
+draft pull request with the line `Claims: <interface>` in its description:
+the page shows it, a draft is not gated, and its number is the one the
+contribution will have (DESIGN §8.2). When a merged contribution is found not to build, or
 is removed, the job says so on the pull request it came in. This has run on real pull requests of a test
 repository; pull requests from forks and projects with dependencies have
 not (DESIGN §6.7).
+
+**Contributing to a project.** In a clone of the project, with rave built
+(`lake build` in a checkout of rave, from which these are run):
+
+    python3 -m rave work  -C CLONE                 # what is open, with what each interface asks for
+    python3 -m rave claim -C CLONE Spec.Report     # a draft pull request that claims it; writes Contrib/P<n>.lean to start from
+    python3 -m rave check -C CLONE                 # the gate, here, on your files
+    python3 -m rave send  -C CLONE                 # check, push, mark ready for review: the project's gate decides
+
+`claim --needs A B` starts a plan instead: an interface file for each name
+and a `term` that takes them as arguments. `claim` and `send` use the `gh`
+command to open the pull request and to mark it ready. The clone's branches
+and index are left alone (DESIGN §8.3).
 
 A project that requires other packages (Mathlib) needs them prepared once,
 for the manifest on main, in a tree where no contributed code is built: for

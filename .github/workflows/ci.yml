@@ -117,6 +117,7 @@ jobs:
           s = json.load(sys.stdin)
           assert s["main"] == os.environ["MAIN"], s["main"]
           pos = next(i for i in s["interfaces"] if i["name"] == "Spec.Pos")
-          assert (pos["state"], pos["solved_by"]) == ("solved", 1), pos'
+          assert (pos["state"], pos["solved_by"]) == ("solved", 1), pos
+          assert isinstance(s["claims"], list), "the open pull requests were not read"'
           echo "::notice title=action::two pull requests gated through action.yml: $FIRST, $SECOND; ledger: $events"
 

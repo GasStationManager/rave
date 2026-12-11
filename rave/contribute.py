@@ -1,0 +1,334 @@
+"""For a contributor, in a clone of a project: see what is open, say that
+you are working on something, check your files as the gate will, and send
+them. None of it is trusted by the project: the gate on the project's side
+decides. The clone's branches, index and checked-out files are left alone
+but for the starting files `claim` writes; what is kept is under the
+clone's `.git/rave` and in refs under `refs/rave/`."""
+
+from __future__ import annotations
+
+import json
+import re
+import secrets
+import shutil
+import subprocess
+from pathlib import Path
+
+from . import blueprint
+from .bot import Bot
+from .shell import Hub, ShellError
+
+MAIN = "refs/rave/main"
+STATE = "refs/rave/state"
+NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*")
+
+FILL = """module
+public import {module}
+
+public section
+namespace Contrib.P{n}
+
+/-- A solution of `{iface}` is a term of its type, named `term`. -/
+def term : {iface} := sorry
+
+end Contrib.P{n}
+"""
+
+PLAN = """module
+public import {module}
+{imports}
+
+public section
+namespace Contrib.P{n}
+
+/-- A solution of `{iface}` from what the arguments ask for. Each argument is
+used only through what its interface says. -/
+def term {args} : {iface} := sorry
+
+end Contrib.P{n}
+"""
+
+IFACE = """module
+namespace Iface.P{n}
+
+/-- Say what this asks for. Whoever solves it reads this file and nothing
+of the plan that uses it. -/
+@[expose] public def {name} : Type := sorry
+
+end Iface.P{n}
+"""
+
+
+class Clone:
+    def __init__(self, dir: Path | str = ".", project: str | None = None, to: str = "origin",
+                 deps: Path | str | None = None, branch: str = "main"):
+        """`project` is the remote the project is read from (`upstream` if
+        the clone has one, else `origin`); `to` is the remote the
+        contributor's own branches are pushed to."""
+        top = subprocess.run(["git", "-C", str(dir), "rev-parse", "--show-toplevel"], capture_output=True)
+        if top.returncode != 0:
+            raise ShellError(f"{dir} is not in a clone of a project")
+        self.dir = Path(top.stdout.decode().strip())
+        self.hub = Hub(self.dir)
+        remotes = self.hub.out("remote").split()
+        self.project = project or ("upstream" if "upstream" in remotes else "origin")
+        self.to = to
+        self.branch = branch
+        self.private = (self.dir / self.hub.out("rev-parse", "--git-common-dir")).resolve() / "rave"
+        self.private.mkdir(parents=True, exist_ok=True)
+        if deps is None and (self.dir / ".lake" / "packages").is_dir() and shutil.which("bwrap"):
+            deps = self.dir / ".lake" / "packages"
+        self.deps = deps
+
+    # ---- the project as the remote has it -------------------------------
+
+    def main(self) -> str:
+        r = self.hub.git("fetch", "--quiet", "--no-tags", self.project,
+                         f"+refs/heads/{self.branch}:{MAIN}", check=False)
+        if r.returncode != 0:
+            raise ShellError(f"cannot read {self.branch} of {self.project}: {r.stderr.decode().strip()}")
+        return self.hub.rev(MAIN)
+
+    def bot(self) -> Bot:
+        self.main()
+        return Bot(self.hub, self.private, main=MAIN, deps=self.deps)
+
+    def state(self, fresh: bool = False) -> dict:
+        """The project's state: as published on the remote if it is there
+        and is of the remote's main; else worked out here, which builds main."""
+        main = self.main()
+        if not fresh:
+            r = self.hub.git("fetch", "--quiet", "--no-tags", self.project,
+                             f"+refs/heads/rave-state:{STATE}", check=False)
+            if r.returncode == 0:
+                try:
+                    s = json.loads(self.hub.read(self.hub.rev(STATE), "state.json"))
+                    if s.get("schema") == blueprint.SCHEMA and s.get("main") == main:
+                        return s
+                except (ValueError, ShellError):
+                    pass
+        return blueprint.state(self.bot(), self.repository(self.project))
+
+    def repository(self, remote: str) -> str | None:
+        """owner/name of a remote on a hosting service, read off its address."""
+        url = self.hub.out("config", "--get", f"remote.{remote}.url", check=False)
+        m = re.search(r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(\.git)?/?$", url)
+        return f"{m[1]}/{m[2]}" if m and re.match(r"[a-z+]+://|[^/]+@[^/]+:", url) else None
+
+    def _commit(self, tree: str, parents: list[str], message: str) -> str:
+        """A commit of the contributor's own (the hub's are the bot's)."""
+        args = ["commit-tree", tree, "-m", message]
+        for p in parents:
+            args += ["-p", p]
+        r = self.hub.git(*args, check=False)
+        if r.returncode != 0:
+            raise ShellError(f"git cannot commit: {r.stderr.decode().strip()}")
+        return r.stdout.decode().strip()
+
+    # ---- claims ---------------------------------------------------------
+
+    def _claims(self) -> dict:
+        path = self.private / "claims.json"
+        return json.loads(path.read_text()) if path.is_file() else {}
+
+    def _note(self, n: int, **fields) -> None:
+        held = self._claims()
+        held[str(n)] = {**held.get(str(n), {}), **fields}
+        (self.private / "claims.json").write_text(json.dumps(held, indent=1, sort_keys=True))
+
+    def claim(self, iface: str, needs: list[str] = (), pr: int | None = None) -> dict:
+        """Say that `iface` is being worked on: a draft pull request with
+        the line that claims it, whose number is the contribution's. Then
+        the files to start from, where there are none. With `pr`, a pull
+        request opened by other means is used as it is."""
+        if not NAME.fullmatch(iface):
+            raise ShellError(f"not an interface's name: {iface}")
+        for name in needs:
+            if not re.fullmatch(r"[A-Z][A-Za-z0-9_]*", name):
+                raise ShellError(f"a new interface is named like a type, in one word: {name}")
+        s = self.state()
+        found = next((i for i in s["interfaces"] if i["name"] == iface), None)
+        if found is None:
+            raise ShellError(f"the project has no interface {iface}")
+        notes = []
+        if found["state"] != "open":
+            notes.append(f"{iface} is {blueprint.SHOWN[found['state']][1]}, not open; a second solution is still a contribution")
+        standing = [c for c in found.get("claims", []) if not c["expired"]]
+        if standing:
+            notes.append("already claimed by " + ", ".join(f"#{c['pr']} {c['author']}" for c in standing)
+                         + "; a claim blocks nobody")
+        branch = None
+        if pr is None:
+            main = self.hub.rev(MAIN)
+            branch = f"rave-{iface.split('.')[-1]}-{secrets.token_hex(3)}"
+            commit = self._commit(self.hub.out("rev-parse", f"{main}^{{tree}}"), [main], f"Claim {iface}")
+            r = self.hub.git("push", "--quiet", self.to, f"{commit}:refs/heads/{branch}", check=False)
+            if r.returncode != 0:
+                raise ShellError(f"cannot push to {self.to}: {r.stderr.decode().strip()}")
+            pr = self._open(iface, branch)
+        self._note(pr, interface=iface, **({"branch": branch, "to": self.to} if branch else {}))
+        written = self.start(pr, iface, found.get("path") or blueprint.path_of(iface), list(needs))
+        return {"pr": pr, "interface": iface, "branch": branch, "written": written, "notes": notes}
+
+    def _open(self, iface: str, branch: str) -> int:
+        project, mine = self.repository(self.project), self.repository(self.to)
+        if not project or not mine:
+            raise ShellError("the remotes are not on a hosting service this can open a pull request on; "
+                             f"open a draft one from {branch} with the line `Claims: {iface}`, "
+                             "and give its number with --pr")
+        r = gh("api", "-X", "POST", f"repos/{project}/pulls", "-f", f"title=Claim {iface}",
+               "-f", f"head={mine.split('/')[0]}:{branch}", "-f", f"base={self.branch}",
+               "-f", f"body=Claims: {iface}", "-F", "draft=true", "--jq", ".number")
+        if r.returncode != 0 or not r.stdout.decode().strip().isdigit():
+            raise ShellError(f"the branch {branch} is pushed, but no pull request was opened: "
+                             f"{(r.stderr.decode() or r.stdout.decode()).strip()}")
+        return int(r.stdout.decode())
+
+    def start(self, n: int, iface: str, path: str, needs: list[str]) -> list[str]:
+        """Files to start from, written only where there is none."""
+        module = path[:-len(".lean")].replace("/", ".")
+        files = {f"Iface/P{n}/{name}.lean": IFACE.format(n=n, name=name) for name in needs}
+        if needs:
+            files[f"Contrib/P{n}.lean"] = PLAN.format(
+                n=n, iface=iface, module=module,
+                imports="\n".join(f"public import Iface.P{n}.{name}" for name in needs),
+                args=" ".join(f"({name[0].lower() + name[1:]} : Iface.P{n}.{name})" for name in needs))
+        else:
+            files[f"Contrib/P{n}.lean"] = FILL.format(n=n, iface=iface, module=module)
+        written = []
+        for rel, text in files.items():
+            if not (self.dir / rel).exists():
+                (self.dir / rel).parent.mkdir(parents=True, exist_ok=True)
+                (self.dir / rel).write_text(text)
+                written.append(rel)
+        return written
+
+    # ---- a contribution's files -----------------------------------------
+
+    def numbers(self) -> list[int]:
+        """The contributions in the checked-out files that main does not have."""
+        on_main = set(self.hub.files(self.hub.rev(MAIN)))
+        found = []
+        for p in sorted((self.dir / "Contrib").glob("P*.lean")):
+            if re.fullmatch(r"P[1-9][0-9]*", p.stem) and f"Contrib/{p.name}" not in on_main:
+                found.append(int(p.stem[1:]))
+        return sorted(found)
+
+    def which(self, pr: int | None) -> int:
+        self.main()
+        if pr is not None:
+            return pr
+        found = self.numbers()
+        if len(found) != 1:
+            raise ShellError(("no file Contrib/P<n>.lean here that main does not have" if not found else
+                              "several contributions here (" + ", ".join(f"P{n}" for n in found) + ")")
+                             + "; say which with --pr")
+        return found[0]
+
+    def files(self, n: int) -> dict[str, bytes]:
+        """What pull request `n` may add, as checked out: its contribution,
+        its interfaces and its library files."""
+        paths = [self.dir / "Contrib" / f"P{n}.lean"]
+        for d in ("Iface", "Lib"):
+            paths += sorted(p for p in (self.dir / d / f"P{n}").rglob("*") if p.is_file())
+        return {str(p.relative_to(self.dir)): p.read_bytes() for p in paths if p.is_file()}
+
+    def check(self, pr: int | None = None) -> dict:
+        """The gate, on these files added to the project's main. Nothing is
+        sent anywhere."""
+        n = self.which(pr)
+        files = self.files(n)
+        if f"Contrib/P{n}.lean" not in files:
+            raise ShellError(f"no file Contrib/P{n}.lean")
+        bot = self.bot()
+        main = self.hub.rev(MAIN)
+        head = self._commit(self.hub.edit_tree(main, files, []), [main], f"P{n}")
+        return {**bot.submit(n, head, dry_run=True), "files": sorted(files)}
+
+    def send(self, pr: int | None = None, branch: str | None = None, unchecked: bool = False) -> dict:
+        """Check, and if the gate would accept, push the files to the pull
+        request's branch and mark it ready for review, which is when the
+        project's gate looks at it."""
+        n = self.which(pr)
+        result = {"pr": n, "decision": "unchecked"} if unchecked else self.check(n)
+        if result["decision"] not in ("accept", "unchecked"):
+            return {**result, "sent": False}
+        held = self._claims().get(str(n), {})
+        branch, to = branch or held.get("branch"), held.get("to", self.to)
+        if not branch:
+            raise ShellError(f"which branch is pull request {n} from? Say so with --branch")
+        there = [l.split("\t")[0] for l in self.hub.out("ls-remote", to, f"refs/heads/{branch}").splitlines()]
+        if not there:
+            raise ShellError(f"{to} has no branch {branch}")
+        self.hub.git("fetch", "--quiet", "--no-tags", to, f"+refs/heads/{branch}:refs/rave/branch")
+        tip, files = there[0], self.files(n)
+        tree = self.hub.edit_tree(tip, files, [])
+        if tree == self.hub.out("rev-parse", f"{tip}^{{tree}}"):
+            commit = tip
+        else:
+            what = (result.get("manifest") or {}).get("provides") or held.get("interface") or "a contribution"
+            commit = self._commit(tree, [tip], f"P{n}: {what}")
+            r = self.hub.git("push", "--quiet", to, f"{commit}:refs/heads/{branch}", check=False)
+            if r.returncode != 0:
+                raise ShellError(f"cannot push to {to}: {r.stderr.decode().strip()}")
+        project = self.repository(self.project)
+        ready = project is not None and gh("pr", "ready", str(n), "--repo", project).returncode == 0
+        return {**result, "sent": True, "commit": commit, "branch": branch, "ready": ready}
+
+
+def gh(*args: str) -> subprocess.CompletedProcess:
+    if shutil.which("gh") is None:
+        return subprocess.CompletedProcess(args, 127, b"", b"the command `gh` is not installed")
+    return subprocess.run(["gh", *args], capture_output=True)
+
+
+def show_work(s: dict) -> str:
+    by_name = {i["name"]: i for i in s["interfaces"]}
+    by_id = {k["id"]: k for k in s["contributions"]}
+    lines = [f"main {s['main'][:12]}: {len(s['work'])} open"]
+    for name in s["work"]:
+        i = by_name[name]
+        lines.append(f"\n{name}" + ("  (root)" if i["root"] else ""))
+        if i["doc"]:
+            lines.append(f"  {i['doc']}")
+        lines.append(f"  declared in {i['path']}")
+        plans = [f"P{n}" + (" (dead)" if by_id[n]["dead"] else "") for n in i["plans"]]
+        if plans:
+            lines.append("  plans so far: " + ", ".join(plans))
+        for c in i.get("claims", []):
+            lines.append(f"  claimed by #{c['pr']} {c['author']}" + (" (lapsed)" if c["expired"] else ""))
+    if s.get("claims") is None:
+        lines.append("\n(claims were not read for this state)")
+    return "\n".join(lines)
+
+
+def show_claim(r: dict) -> str:
+    n = r["pr"]
+    lines = [f"pull request {n} claims {r['interface']}" + (f" (branch {r['branch']})" if r["branch"] else "")]
+    lines += [f"note: {x}" for x in r["notes"]]
+    lines += [f"wrote {p}" for p in r["written"]]
+    lines += [f"Your contribution is Contrib/P{n}.lean, with `term` of the interface's type.",
+              "`rave check` runs the gate on it here; `rave send` pushes it and asks the project's gate."]
+    return "\n".join(lines)
+
+
+def show_check(r: dict) -> str:
+    lines = [f"P{r['pr']}: {r['decision']}" + (f"  {r.get('code', '')}" if r["decision"] != "accept" else "")]
+    if r.get("detail"):
+        lines.append(f"  {r['detail']}")
+    m = r.get("manifest")
+    if m:
+        lines.append(f"  provides {m['provides']}" + (f"  from {', '.join(m['requires'])}" if m["requires"] else ""))
+    if r.get("ifaces"):
+        lines.append("  new interfaces: " + ", ".join(r["ifaces"]))
+    build = r.get("build") or {}
+    if build.get("log_tail"):
+        lines.append(build["log_tail"])
+    if "sent" in r:
+        if not r["sent"]:
+            lines.append("not sent")
+        else:
+            lines.append(f"pushed to {r['branch']}")
+            lines.append("marked ready for review: the project's gate decides now" if r["ready"] else
+                         "NOT marked ready for review: do that on the pull request, and the project's gate decides")
+    return "\n".join(lines)

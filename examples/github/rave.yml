@@ -1,6 +1,7 @@
 # For a rave project: copy to .github/workflows/rave.yml on main.
 #
 # Every pull request is gated, and merged by the bot if the gate accepts it.
+# A draft is not gated: it is a claim, saying who is working on what.
 # The job runs with main's workflow and main's files; the pull request's
 # files are fetched as data and built in a sandbox. The bot's other commands
 # are run by hand (Actions, "Run workflow"): the status, a link of a root,
@@ -12,7 +13,7 @@ name: rave
 
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited, closed]
   workflow_dispatch:
     inputs:
       command:
@@ -43,7 +44,9 @@ concurrency:
 
 jobs:
   gate:
-    if: github.event_name == 'pull_request_target'
+    if: >-
+      github.event_name == 'pull_request_target' && !github.event.pull_request.draft
+      && contains(fromJSON('["opened", "synchronize", "reopened", "ready_for_review"]'), github.event.action)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -51,6 +54,24 @@ jobs:
         with:
           fetch-depth: 0
       - uses: GasStationManager/rave@main
+
+  # A pull request with a line "Claims: <interface>" in its description says
+  # that someone is working on that interface; a draft is enough. The state
+  # of the project is written again when a draft appears or moves, and when
+  # any pull request's description changes or it is closed.
+  claim:
+    if: >-
+      github.event_name == 'pull_request_target' && (github.event.pull_request.draft
+      || github.event.action == 'edited' || github.event.action == 'closed')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: GasStationManager/rave@main
+        with:
+          command: state
 
   by-hand:
     if: github.event_name != 'pull_request_target'

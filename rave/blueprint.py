@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import re
+import time
+from datetime import datetime
 from pathlib import Path
 
 from . import shell
@@ -18,6 +20,9 @@ BOTTOM = "False"
 FILES = ("state.json", "README.md", "index.html")
 #: Past this many nodes the diagram in `README.md` shows only what is needed.
 DIAGRAM_NODES = 150
+#: How long a claim stands with nothing happening on its pull request,
+#: unless the project says otherwise (`claim_ttl_hours` under `[coordination]`).
+CLAIM_TTL_HOURS = 72
 
 
 def path_of(iface: str) -> str:
@@ -36,8 +41,53 @@ def doc_of(source: str, iface: str) -> str:
     return " ".join(found.split())
 
 
-def state(bot, repository: str | None = None) -> dict:
-    """The project on main, as the bot reads it."""
+def claims(pulls: list[dict], names: list[str], now: float, ttl_hours: float,
+           merged: set[int] = frozenset()) -> list[dict]:
+    """Who says they are working on what. A claim is an open pull request
+    with a line `Claims: <interface>` in its description or title; a draft
+    is enough, and its number is the one the contribution will have. It
+    lapses when nothing has happened on the pull request (a push, a comment,
+    an edit) for `ttl_hours`. A pull request already on main claims nothing.
+    Claims are advisory: this is read off text anyone can write, shown to
+    whoever picks work, and used for nothing else."""
+    out = []
+    for p in sorted(pulls, key=lambda p: p.get("number", 0)):
+        if p.get("number") in merged:
+            continue
+        text = f"{p.get('title') or ''}\n{p.get('body') or ''}"
+        named = re.findall(r"^[ \t>*-]*claims?:[ \t]*`?([\w.]+)`?[ \t]*\r?$", text, re.I | re.M)
+        try:
+            updated = datetime.fromisoformat(str(p.get("updated_at")).replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            continue
+        for name in dict.fromkeys(named):
+            if name in names and isinstance(p.get("number"), int):
+                out.append({"pr": p["number"], "author": str(p.get("user") or ""), "interface": name,
+                            "draft": bool(p.get("draft")), "updated": p["updated_at"],
+                            "expired": now - updated > ttl_hours * 3600})
+    return out
+
+
+def note_claims(bot, s: dict) -> None:
+    """Put claims in the ledger: each once, and once more each time it
+    lapses (a lapsed claim stands again when something happens on its pull
+    request)."""
+    def key(event, pr, interface, updated):
+        return (event, pr, interface) + ((updated,) if event == "claim_expired" else ())
+    seen = {key(e["event"], e["pr"], e["interface"], e.get("updated")) for e in bot.ledger()
+            if e["event"] in ("claim", "claim_expired")}
+    for c in s["claims"] or []:
+        for event in ["claim"] + (["claim_expired"] if c["expired"] else []):
+            if key(event, c["pr"], c["interface"], c["updated"]) not in seen:
+                bot.record(event, pr=c["pr"], author=c["author"], interface=c["interface"], updated=c["updated"])
+
+
+def state(bot, repository: str | None = None, pulls: list[dict] | None = None,
+          now: float | None = None) -> dict:
+    """The project on main, as the bot reads it. `pulls` is the open pull
+    requests as the hosting service lists them (number, title, body, user,
+    draft, updated_at), from which claims are read; without it the state
+    says that claims were not read."""
     c = bot.contributions()
     main, files, cs = c["main"], c["files"], c["contributions"]
     at = {level: core({"op": "status", "roots": c["roots"], "contributions": cs, "level": level})
@@ -79,7 +129,17 @@ def state(bot, repository: str | None = None) -> dict:
             "plans": [k["id"] for k in gives if k["requires"]],
             "refuted_by": [k["id"] for k in cs if k["provides"] == BOTTOM and k["requires"] == [name]],
             "required_by": [k["id"] for k in cs if name in k["requires"] and k["provides"] != BOTTOM],
+            "claims": [],
         })
+    said = bot.hub.config(main).get("coordination")
+    ttl = said.get("claim_ttl_hours") if isinstance(said, dict) else None
+    if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl <= 0:
+        ttl = CLAIM_TTL_HOURS
+    merged = {k["id"] for k in cs} | set(c["broken"]["removed"])
+    claimed = None if pulls is None else claims(pulls, names, time.time() if now is None else now, ttl, merged)
+    for cl in claimed or []:
+        next(i for i in interfaces if i["name"] == cl["interface"])["claims"].append(
+            {k: v for k, v in cl.items() if k != "interface"})
 
     contributions = [{
         "id": k["id"], "author": bot.author_of(k["id"]),
@@ -99,6 +159,7 @@ def state(bot, repository: str | None = None) -> dict:
     return {
         "schema": SCHEMA, "repository": repository, "main": main, "roots": c["roots"],
         "interfaces": interfaces, "contributions": contributions, "work": work,
+        "claims": claimed, "claim_ttl_hours": ttl,
         "links": sorted(links, key=lambda l: l["revision"]),
         "broken": {"prs": c["broken"]["removed"], "modules": c["broken"]["modules"]},
         "unreadable": c["refused"], "alarm": at["compiled"]["alarm"],
@@ -125,6 +186,11 @@ def _name(s: dict, i: dict) -> str:
     return f"[`{i['name']}`]({url})" if url else f"`{i['name']}`"
 
 
+def _claims(s: dict, i: dict) -> str:
+    return ", ".join(f"{_pr(s, c['pr'])} {_cell(c['author'])}" + (" (lapsed)" if c["expired"] else "")
+                     for c in i["claims"])
+
+
 def _cell(text: str) -> str:
     return text.replace("|", "\\|").replace("\n", " ")
 
@@ -144,6 +210,8 @@ def diagram(s: dict) -> str:
     for i in ifaces:
         mark, word = SHOWN[i["state"]]
         by = f" by P{i['solved_by']}" if i["solved_by"] else ""
+        live = [c for c in i["claims"] if not c["expired"]] if i["state"] == "open" else []
+        by += ", claimed" if live else ""
         label = f"{'ROOT ' if i['root'] else ''}{i['name']}<br/>{mark} {word}{by}"
         lines.append(f'  {shown[i["name"]]}["{label}"]:::{i["state"]}')
     for k in plans:
@@ -188,12 +256,20 @@ def markdown(s: dict) -> str:
         out += ["Each of these is needed for a root and has no solution yet. A solution is a pull request "
                 "adding `Contrib/P<n>.lean` with a term of the interface's type, either directly or from "
                 "new, smaller interfaces it declares.", "",
-                "| interface | what it asks for | needed by | plans so far |", "|---|---|---|---|"]
+                "| interface | what it asks for | needed by | plans so far | claimed by |", "|---|---|---|---|---|"]
         for name in s["work"]:
             i = by_name[name]
             need = "a root" if i["root"] else ", ".join(_pr(s, n) for n in i["required_by"] if not by_id[n]["dead"])
             plans = ", ".join(_pr(s, n) + (" (dead)" if by_id[n]["dead"] else "") for n in i["plans"]) or "none"
-            out.append(f"| {_name(s, i)} | {_cell(i['doc']) or '(no comment)'} | {need} | {plans} |")
+            out.append(f"| {_name(s, i)} | {_cell(i['doc']) or '(no comment)'} | {need} | {plans} | {_claims(s, i)} |")
+        out += ["", "**To work on one**, say so first: open a draft pull request whose description has the line "
+                "`Claims: <interface>`. Its number `n` is the one your contribution will have, so your file is "
+                "`Contrib/P<n>.lean`. Push it, mark the pull request ready for review, and the gate decides. "
+                f"A claim blocks nobody, and lapses after {s['claim_ttl_hours']} hours with nothing happening "
+                "on the pull request. With rave at hand, `python3 -m rave claim <interface>` in a clone "
+                "does the first step and writes the file to start from, `check` runs the gate there, and "
+                "`send` pushes and marks ready."
+                + ("" if s["claims"] is not None else " (Claims were not read for this page.)")]
     else:
         out.append("Nothing is open.")
     out += ["", "## Diagram", "",

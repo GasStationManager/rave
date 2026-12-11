@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import blueprint
+from . import blueprint, contribute
 from .bot import Bot
 from .remote import LedgerBranch, RemoteHub
 from .shell import ShellError, core
@@ -97,9 +97,39 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--publish", action="store_true", help="put them on a branch of the repository")
     p.add_argument("--state-branch", default="rave-state")
     p.add_argument("--repository", help="owner/name on GitHub, for links to files and pull requests")
+    p.add_argument("--pulls", help="the open pull requests, one JSON object a line (number, title, body, "
+                                   "user, draft, updated_at): claims are read from them")
+
+    def clone_cmd(name: str, help: str) -> argparse.ArgumentParser:
+        p = sub.add_parser(name, help=help)
+        p.add_argument("-C", dest="dir", default=".", help="a clone of the project (default: here)")
+        p.add_argument("--project", help="the remote the project is read from (default: upstream if "
+                                         "there is one, else origin)")
+        p.add_argument("--to", default="origin", help="the remote your branches are pushed to")
+        p.add_argument("--deps", help="the project's dependencies, prepared (default: the clone's "
+                                      ".lake/packages, if it has one)")
+        p.add_argument("--json", action="store_true")
+        return p
+
+    p = clone_cmd("work", "for a contributor: what is open in the project")
+    p.add_argument("--fresh", action="store_true", help="work it out here instead of reading what the project published")
+    p = clone_cmd("claim", "for a contributor: say that you are working on an interface (a draft pull "
+                           "request), and get the files to start from")
+    p.add_argument("interface")
+    p.add_argument("--needs", nargs="+", default=[], metavar="NAME",
+                   help="start a plan: new interfaces the solution will take as arguments")
+    p.add_argument("--pr", type=int, help="a pull request you opened yourself, instead of opening one")
+    p = clone_cmd("check", "for a contributor: run the gate here on your contribution's files")
+    p.add_argument("--pr", type=int, help="which contribution (default: the one here that main does not have)")
+    p = clone_cmd("send", "for a contributor: check, push the files to the pull request and mark it ready for review")
+    p.add_argument("--pr", type=int)
+    p.add_argument("--branch", help="the pull request's branch, if it was not opened by `claim`")
+    p.add_argument("--unchecked", action="store_true", help="send without running the gate here")
 
     a = ap.parse_args(argv)
     try:
+        if a.cmd in ("work", "claim", "check", "send"):
+            return contributor(a)
         if a.cmd == "selfcheck":
             r = core({"op": "selfcheck", "n": a.n, "seed": a.seed})
             for name, k in sorted(r["counts"].items()):
@@ -124,6 +154,25 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
 
+def contributor(a: argparse.Namespace) -> int:
+    """A contributor's command, in a clone of the project."""
+    clone = contribute.Clone(a.dir, a.project, a.to, a.deps)
+    if a.cmd == "work":
+        out, ok = clone.state(a.fresh), True
+        text = contribute.show_work(out)
+    elif a.cmd == "claim":
+        out, ok = clone.claim(a.interface, a.needs, a.pr), True
+        text = contribute.show_claim(out)
+    elif a.cmd == "check":
+        out = clone.check(a.pr)
+        ok, text = out["decision"] == "accept", contribute.show_check(out)
+    else:
+        out = clone.send(a.pr, a.branch, a.unchecked)
+        ok, text = out["sent"] and out["ready"], contribute.show_check(out)
+    print(json.dumps(out, sort_keys=True) if a.json else text)
+    return 0 if ok else 1
+
+
 def run(a: argparse.Namespace, bot: Bot) -> int:
     """Carry out a bot command and print its result."""
     if a.cmd == "open":
@@ -144,7 +193,12 @@ def run(a: argparse.Namespace, bot: Bot) -> int:
         text = out["text"] if out["ok"] else f"no link: {out.get('code', out.get('reason'))} {out.get('detail', '')}"
         text += show_program(out.get("program"))
     elif a.cmd == "blueprint":
-        out = blueprint.state(bot, a.repository)
+        pulls = None
+        if a.pulls:
+            pulls = [json.loads(l) for l in Path(a.pulls).read_text().splitlines() if l.strip()]
+        out = blueprint.state(bot, a.repository, pulls)
+        if a.publish:
+            blueprint.note_claims(bot, out)
         text = blueprint.markdown(out)
         if a.out:
             blueprint.write(out, Path(a.out))
