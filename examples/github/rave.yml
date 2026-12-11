@@ -2,13 +2,12 @@
 #
 # Every pull request is gated, and merged by the bot if the gate accepts it.
 # The job runs with main's workflow and main's files; the pull request's
-# files are fetched as data and built in a sandbox. A link is made on
-# request (Actions, "Run workflow").
+# files are fetched as data and built in a sandbox. The bot's other commands
+# are run by hand (Actions, "Run workflow"): the status, a link of a root,
+# the removal of a contribution.
 #
 # Nothing else is set up: the ledger is kept on the branch `rave-ledger`,
-# which the bot creates. Not yet run on real pull requests (DESIGN §6.7). If
-# the job's pushes are refused, see Settings, Actions, General, Workflow
-# permissions.
+# which the bot creates.
 name: rave
 
 on:
@@ -16,11 +15,22 @@ on:
     types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:
+      command:
+        description: What to do
+        type: choice
+        options: [status, link, excise]
+        default: status
       root:
-        description: The root to link (empty for the status only)
-      level:
-        description: compiled or verified
-        default: verified
+        description: "link: the root, for example Spec.PayAll"
+      pr:
+        description: "excise: the number of the contribution to remove"
+      reason:
+        description: "excise: why"
+  # A pull request's job may read what the service keeps between jobs (the
+  # toolchain, rave's build, builds of main) and may not write it. This run
+  # writes it.
+  schedule:
+    - cron: "17 3 * * *"
 
 permissions:
   contents: write
@@ -29,7 +39,7 @@ permissions:
 # One job per pull request at a time. Jobs of different pull requests run
 # side by side: main moves only by a push that names the main a job checked.
 concurrency:
-  group: rave-${{ github.event.pull_request.number || 'link' }}
+  group: rave-${{ github.event.pull_request.number || 'by-hand' }}
 
 jobs:
   gate:
@@ -42,8 +52,8 @@ jobs:
           fetch-depth: 0
       - uses: GasStationManager/rave@main
 
-  link:
-    if: github.event_name == 'workflow_dispatch'
+  by-hand:
+    if: github.event_name != 'pull_request_target'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -51,19 +61,19 @@ jobs:
         with:
           fetch-depth: 0
       - uses: GasStationManager/rave@main
-        if: inputs.root != ''
-        id: link
+        if: inputs.command == 'link' || inputs.command == 'excise'
+        id: act
         with:
-          command: link
+          command: ${{ inputs.command }}
           root: ${{ inputs.root }}
-          level: ${{ inputs.level }}
+          pr: ${{ inputs.pr }}
+          reason: ${{ inputs.reason }}
       - uses: GasStationManager/rave@main
         with:
           command: status
-          level: ${{ inputs.level }}
       - uses: actions/upload-artifact@v4
-        if: inputs.root != ''
+        if: inputs.command == 'link'
         with:
           name: programs
-          path: ${{ steps.link.outputs.state }}/programs
+          path: ${{ steps.act.outputs.state }}/programs
           if-no-files-found: ignore
