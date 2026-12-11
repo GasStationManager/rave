@@ -24,12 +24,9 @@ class RemoteHub(Hub):
     def fetch(self, ref: str) -> bool:
         """Bring the local `ref` to where the remote has it. False if the
         remote has no such ref; the local one is then removed."""
-        listed = self.git("ls-remote", "--exit-code", self.remote, ref, check=False)
-        if listed.returncode == 2:
+        if self.remote_rev(ref) == ABSENT:
             self.git("update-ref", "-d", ref)
             return False
-        if listed.returncode != 0:
-            raise ShellError(f"cannot reach {self.remote}: {listed.stderr.decode().strip()}")
         self.git("fetch", "--quiet", "--no-tags", "--update-head-ok", self.remote, f"+{ref}:{ref}")
         return True
 
@@ -41,17 +38,28 @@ class RemoteHub(Hub):
     def cas(self, ref: str, new: str, old: str) -> bool:
         """Move `ref` on the remote to `new` only if it still is `old`
         there (`ABSENT`: only if it is not there). A push that fails for any
-        other reason is an error, not a lost race."""
+        other reason is an error, not a lost race.
+
+        Which of the two a failed push was is read off the remote, not off
+        the push's message: a remote refuses a push that lost a race in more
+        than one way, depending on when it noticed."""
         r = self.git("push", "--porcelain", f"--force-with-lease={ref}:{old}", self.remote,
                      f"{new}:{ref}", check=False)
-        if r.returncode == 0:
+        there = new if r.returncode == 0 else self.remote_rev(ref)
+        if there == new:
             self.git("update-ref", ref, new)
             return True
-        report = r.stdout.decode()
-        if any(l.startswith("!") and ("stale info" in l or "fetch first" in l or "non-fast-forward" in l)
-               for l in report.splitlines()):
+        if there != old:
             return False
-        raise ShellError(f"git push {ref}: {(r.stderr.decode() or report).strip()}")
+        raise ShellError(f"git push {ref}: {(r.stderr.decode() or r.stdout.decode()).strip()}")
+
+    def remote_rev(self, ref: str) -> str:
+        """What the remote has at `ref` now; `ABSENT` if nothing."""
+        r = self.git("ls-remote", self.remote, ref, check=False)
+        if r.returncode != 0:
+            raise ShellError(f"cannot reach {self.remote}: {r.stderr.decode().strip()}")
+        lines = [l.split("\t") for l in r.stdout.decode().splitlines()]
+        return next((sha for sha, name in lines if name == ref), ABSENT)
 
 
 class LedgerBranch:
@@ -71,6 +79,12 @@ class LedgerBranch:
         data = self.hub.read(self.tip, self.FILE) if self.tip else b""
         self.bot.ledger_path.write_bytes(data)
         self.base = len(data.splitlines())
+
+    def start(self) -> None:
+        """`pull`, and note what an earlier job put on main and left no
+        entry for: it was stopped, or failed, between its two pushes."""
+        self.pull()
+        self.bot.recover()
 
     def push(self, attempts: int = 20) -> None:
         for _ in range(attempts):

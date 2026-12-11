@@ -95,7 +95,7 @@ def main(argv: list[str] | None = None) -> int:
             return run(a, Bot(a.hub, a.state, deps=a.deps))
         bot = Bot(RemoteHub(a.hub, a.remote), a.state, deps=a.deps)
         kept = LedgerBranch(bot, f"refs/heads/{a.ledger_branch}")
-        kept.pull()
+        kept.start()
         try:
             return run(a, bot)
         finally:

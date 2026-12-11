@@ -96,6 +96,31 @@ class Bot:
             self.record("opened", pr=number, author=author)
             return number
 
+    def recover(self, grace: float = 600, depth: int = 200) -> list[dict]:
+        """Note the bot's commits on main that the ledger has no entry for.
+        The bot moves main first and writes the entry after, so a bot that
+        is stopped in between leaves such a commit. The entry made here says
+        what main shows (the commit, its parents, its subject) and that it
+        was found, not made. A commit younger than `grace` seconds is left
+        alone: its bot may still be about to write. Only the newest `depth`
+        commits are looked at."""
+        with self._lock("state"):
+            known = {e.get("commit") for e in self.ledger()}
+            log = self.hub.out("log", "--first-parent", "-n", str(depth), "--format=%H%x00%P%x00%ct%x00%s",
+                               self.hub.rev(self.main))
+            found = []
+            for line in reversed(log.splitlines()):
+                commit, parents, when, subject = line.split("\0", 3)
+                parents = parents.split()
+                kind = re.fullmatch(r"(Merge|Excise) P([1-9][0-9]*)(: .*)?|Link R[1-9][0-9]*: .*", subject)
+                if commit in known or not kind or not parents or time.time() - int(when) < grace:
+                    continue
+                entry = {"commit": commit, "base": parents[0], "subject": subject}
+                if kind.group(1) == "Merge" and len(parents) == 2:
+                    entry.update(pr=int(kind.group(2)), head=parents[1])
+                found.append(self.record("recovered", **entry))
+            return found
+
     def author_of(self, pr: int) -> str | None:
         for e in self.ledger():
             if e["event"] == "opened" and e["pr"] == pr:

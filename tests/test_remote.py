@@ -134,6 +134,56 @@ class Remote(unittest.TestCase):
         self.assertIn(("raced", 1), events)
         self.assertLess(events.index(("merged", 2)), events.index(("opened", 1)))
 
+    def test_a_job_stopped_between_its_pushes(self):
+        a, b = self.runner("a"), self.runner("b")
+        one, two = self.pull_request(1), self.pull_request(2)
+        a.fetch_pr(1)
+        bot, kept = a.bot()
+        kept.start()
+        bot.open_pr("alice", 1)
+        first = bot.submit(1, one)["commit"]
+        # ... and the job ends here, its ledger entries never pushed.
+
+        # A job right after it leaves the fresh commit alone: its job may
+        # still be writing.
+        rc, r = b.gate(2, "bob", two)
+        self.assertEqual(rc, 0)
+        self.assertEqual([e["event"] for e in self.ledger()], ["opened", "gate", "merged"])
+
+        bot, kept = b.bot()
+        kept.pull()
+        found = bot.recover(grace=0)
+        self.assertEqual([(e["event"], e["commit"], e["pr"], e["base"], e["head"]) for e in found],
+                         [("recovered", first, 1, self.start, one)])
+        self.assertEqual(bot.recover(grace=0), [])
+        kept.push()
+        entries = self.ledger()
+        self.assertEqual([e["event"] for e in entries], ["opened", "gate", "merged", "recovered"])
+        self.assertEqual({e["commit"] for e in entries if "commit" in e},
+                         set(self.origin.out("rev-list", "--first-parent", "main").split()) - {self.start})
+
+    def test_what_a_refused_push_was_is_read_off_the_remote(self):
+        a = self.runner("a")
+        hub = RemoteHub(a.repo)
+        tip = hub.rev("refs/heads/main")
+        tree = hub.out("rev-parse", f"{tip}^{{tree}}")
+        mine = hub.commit_tree(tree, [tip], "mine")
+        theirs = self.origin.commit_tree(tree, [tip], "theirs")
+        hook = self.origin.path / "hooks" / "update"
+
+        # The remote refuses, and main there is as this job expected: an error.
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        with self.assertRaises(ShellError):
+            hub.cas("refs/heads/main", mine, tip)
+        self.assertEqual(self.origin.rev("refs/heads/main"), tip)
+
+        # The remote refuses because main moved after it said where main
+        # was: a lost race, whatever the refusal says.
+        hook.write_text(f"#!/bin/sh\ngit update-ref \"$1\" {theirs}\nexit 1\n")
+        self.assertFalse(hub.cas("refs/heads/main", mine, tip))
+        self.assertEqual(self.origin.rev("refs/heads/main"), theirs)
+
     def test_a_push_that_fails_is_not_a_lost_race(self):
         a = self.runner("a")
         hub = RemoteHub(a.repo)
