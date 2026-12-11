@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from .bot import Bot
 from .remote import LedgerBranch, RemoteHub
@@ -28,6 +29,9 @@ def show_status(s: dict) -> str:
         lines.append("refuted: " + ", ".join(s["refuted"]))
     if s["dead"]:
         lines.append("dead plans: " + ", ".join(f"P{d}" for d in s["dead"]))
+    if s["broken"]["modules"]:
+        lines.append("broken (does not build, not counted): " + ", ".join(f"P{n}" for n in s["broken"]["removed"]))
+        lines += [f"  {m}" for m in s["broken"]["modules"]]
     return "\n".join(lines)
 
 
@@ -59,6 +63,8 @@ def main(argv: list[str] | None = None) -> int:
                                         "repository: main is moved there, and the ledger is kept "
                                         "there on a branch (for a CI job)")
         p.add_argument("--ledger-branch", default="rave-ledger")
+        p.add_argument("--written", help="write the ledger entries this run made to this file, "
+                                         "for whoever tells the people they concern")
         return p
 
     p = sub.add_parser("selfcheck", help="run the core's checks on generated cases")
@@ -74,13 +80,16 @@ def main(argv: list[str] | None = None) -> int:
                                     "hands out the numbers")
     p = bot_cmd("status", "what is solved, open, refuted")
     p.add_argument("--level", choices=["compiled", "verified"], default="compiled")
+    p.add_argument("--again", action="store_true", help="first try once more to build what did not build")
     p = bot_cmd("link", "assemble a root and check the result")
     p.add_argument("--root", required=True)
     p.add_argument("--level", choices=["compiled", "verified"], default="compiled")
     p = bot_cmd("program", "build a link's program again from main, and compare")
     p.add_argument("--revision", type=int, required=True)
     p = bot_cmd("excise", "remove a contribution and what imports it")
-    p.add_argument("--pr", type=int, required=True)
+    which = p.add_mutually_exclusive_group(required=True)
+    which.add_argument("--pr", type=int)
+    which.add_argument("--broken", action="store_true", help="every pull request with a file that does not build")
     p.add_argument("--reason", required=True)
 
     a = ap.parse_args(argv)
@@ -91,15 +100,17 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{k:8d}  {name}")
             print("failures:", r["failures"] or "none")
             return 0 if r["ok"] else 1
-        if not a.remote:
-            return run(a, Bot(a.hub, a.state, deps=a.deps))
-        bot = Bot(RemoteHub(a.hub, a.remote), a.state, deps=a.deps)
-        kept = LedgerBranch(bot, f"refs/heads/{a.ledger_branch}")
-        kept.start()
+        bot = Bot(RemoteHub(a.hub, a.remote) if a.remote else a.hub, a.state, deps=a.deps)
+        kept = LedgerBranch(bot, f"refs/heads/{a.ledger_branch}") if a.remote else None
+        if kept:
+            kept.start()
         try:
             return run(a, bot)
         finally:
-            kept.push()
+            if a.written:
+                Path(a.written).write_text(json.dumps(bot.written, sort_keys=True))
+            if kept:
+                kept.push()
     except ShellError as e:
         print(f"rave: {e}", file=sys.stderr)
         return 2
@@ -118,7 +129,7 @@ def run(a: argparse.Namespace, bot: Bot) -> int:
         if out.get("commit"):
             text += f"\nmerged as {out['commit'][:12]}"
     elif a.cmd == "status":
-        out = bot.status(a.level)
+        out = bot.status(a.level, again=a.again)
         text = show_status(out)
     elif a.cmd == "link":
         out = bot.link(a.root, a.level)
@@ -128,8 +139,8 @@ def run(a: argparse.Namespace, bot: Bot) -> int:
         out = bot.program(a.revision)
         text = show_program(out).strip()
     else:
-        out = bot.excise(a.pr, a.reason)
-        text = "removed: " + ", ".join(f"P{i}" for i in out["removed"])
+        out = bot.excise(None if a.broken else a.pr, a.reason)
+        text = "removed: " + (", ".join(f"P{i}" for i in out["removed"]) or "nothing")
     print(json.dumps(out, indent=2) if a.json else text)
     if a.cmd == "submit":
         return 0 if out["decision"] == "accept" else 1

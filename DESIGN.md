@@ -913,13 +913,84 @@ What the real service showed and the stand-in had not:
 - A pull request's job may read what the service keeps between jobs and
   may not write it. The workflow therefore has a daily run, and the by-hand
   runs, which write it.
-- A contribution whose build depends on the machine (§12, item 14).
+- A contribution whose build depends on the machine. It was merged, and
+  main then built on the runner and nowhere else (§6.8).
 
 Not run: pull requests from forks, a branch rule that lets only the job
 push to main, and a project with dependencies (§6.3), which must be
 prepared in the job before the action runs. Known gap: the gate and the
 push run in one job, where two jobs would keep the token off the machine
 that built contributed code.
+
+### 6.8 A merged contribution that stops building
+
+The gate accepts a file because it built once, on one machine, at one
+moment. Everything after that builds it again: a job that kept nothing, a
+maintainer's machine, a link checked on a build made from nothing. Building
+a Lean file runs code the file brings (`#eval`, macros, elaborators), and
+that code can look at where and when it runs. So a file can pass the gate
+and fail later, by intent or by accident, and a merged file is never edited.
+
+This does not touch what a link certifies: a link is probed again on a
+build made from nothing and its term is judged from the exported text
+(§6.2). What it touches is whether the project can go on.
+
+**What the bot does.** A build of main is of everything that builds. A
+contributed module that fails, or runs out of time, is left out, with
+whatever imports it; the build is run again on the rest until a run adds
+nothing. Only the project's own modules (`Spec`) must build. Then:
+
+- `status` lists the pull requests with a file that does not build, apart
+  from the contributions it counts. The gate and links work on the rest. A
+  pull request that imports a broken file is refused, since its own build
+  fails.
+- The first time a pull request is seen broken, the ledger gets a `broken`
+  entry: the account, the modules, the commit, which other broken pull
+  requests its files import, and the end of the build log. On the hosting
+  service the job posts this on that pull request, where its author sees
+  it.
+- `excise --broken` removes every such pull request; `excise --pr N`
+  removes one. A broken pull request goes whole, with all its files:
+  nothing can be read off a file that does not build, so nothing says which
+  parts could stay. What imported it does not build either and is listed
+  until it is removed the same way. The removal is posted on each removed
+  pull request.
+- A kept build remembers what it left out and does not try it again, so a
+  file that never ends costs its time limit once per machine, not once per
+  job. `status --again` tries again, for a failure that was the machine's.
+
+**How a submitter revises.** Before the merge, by pushing to the pull
+request: every push is gated afresh, and a refusal says why (measured in
+§6.7). After the merge, by a new pull request with the corrected file; the
+old one is removed by a maintainer, or left broken, where it counts for
+nothing. The bot tells the author on the old pull request in both cases.
+
+**What can be caught at the merge.** A dependence on *where* the build
+runs can be mostly removed by showing every build the same machine: the
+tree, the toolchain and the dependencies bound at fixed paths, a fixed home
+and search path, nothing else of the file system. Measured on the toy
+project: built that way from two different directories, the build's code
+saw the same paths and nothing of either directory, and the 24 compiled
+files and build traces came out byte for byte the same
+(`experiments/layout/same_layout.sh`). The sandbox of §6.3
+does not do this yet: it binds the tree where it is, which is how the
+pull request of §6.7 could tell the hosted runner from another machine.
+That removes the accidents (an absolute path, a home directory, a search
+path). It does not stop a file that wants to tell machines apart: the
+build still sees the machine's system directories, which Lean needs, its
+processor count and its speed. Closing that takes the system directories
+from a fixed image as well, named by digest in the project's
+configuration, and even then a build near the time limit passes on one
+machine and not on another. Neither is built.
+
+A dependence on *when* cannot be caught at the merge: the build that
+passes today is the one that fails tomorrow. A second build under a
+different clock would catch a file that reads the clock carelessly, not one
+written to wait. The remedy with no gap is to run a contribution's build
+once, at the gate, and keep the compiled module as the thing later builds
+use, recorded by digest like the kept builds of §6.3 but stored for good
+(§12, item 14). Until then such a file is found by the next build that has
+nothing kept, and removed.
 
 ## 7. What the checker does not settle
 
@@ -1002,7 +1073,9 @@ altered record shows. By kind:
 | `pr_opened` | file hashes at open |
 | `claim`, `claim_expired` | interface |
 | `verified` | the terms covered, tool versions |
-| `excised` | the term, the strong-tier finding, or the excised term it imported |
+| `excised` | what was asked for, every pull request removed and its account, the paths, the reason |
+| `broken` | a merged pull request first seen not to build: its modules, the commit, the broken pull requests it imports, the end of the build log (§6.8) |
+| `recovered` | a commit of the bot's on main that no entry names (§6.7) |
 | `link` | the chosen term per interface, the selection policy, the contributions covered, the judge's outcome (a judge that gave no verdict is an entry too) |
 | `gate_error` | a pull request the gate could not observe (the probe failed or gave no full answer), and why |
 | `root_revised`, `gate_changed` | old and new, the approving maintainer |
@@ -1055,7 +1128,7 @@ function defined by well-founded recursion, derived from its checked term,
 compiled and run (§12, item 6).
 
 Build-order steps 1 and 2 (§14), on Lean v4.36.0, a toy project with four
-roots (`tests/`, 45 tests, about twelve minutes; two more are skipped unless
+roots (`tests/`, 51 tests, about fifteen minutes; two more are skipped unless
 asked for):
 
 - The core's checks (§13.3) on 3,000 generated projects and 6,000 generated
@@ -1160,6 +1233,17 @@ asked for):
   unchanged; plans that take their requirement as an implicit, a strict
   implicit, an instance and three mixed arguments, each linked and judged;
   48 pull request numbers handed out by eight bots at once, all distinct.
+- A merged file that stops building (`tests/test_broken.py`, §6.8): a
+  contribution whose build goes through only where a certain file exists,
+  merged with one that imports it and one that does not, then the file and
+  every kept build taken away. Status lists the two as broken and counts
+  the third; the ledger names both accounts once; a new pull request is
+  merged and one importing the broken file refused; a root is linked;
+  `excise` removes both, or one and then the other; main then builds from
+  nothing. A build that never ends is cut off and listed the same way. A
+  failure put right is taken back with `status --again`. A project whose
+  own specification does not build is an error. The comments for the
+  authors are produced from the ledger entries.
 - An earlier experiment with Lean's separate code generator
   (`experiments/codegen/`), which the generator of §6.6 replaced.
 
@@ -1250,11 +1334,18 @@ Each has a proposed default for version 1.
     directory exists; the gate's runner had it, so it was merged, and main
     then did not build on a machine without it. A file that stops building
     after a date would do the same to every machine. Kept builds hide this
-    until they are gone. And the bot's remedy does not work then: excision
-    reads the contributions off a build of main, so it fails with main.
-    Needed: excision, and a gate, that go on when some contribution does
-    not build, treating it as broken instead of treating main as broken.
-    Not built.
+    until they are gone. The bot now goes on without such a file, says
+    whose it is, and can remove it (§6.8). Two things are open. The build
+    sandbox should show every build the same machine: the same layout,
+    measured to work on the toy project and not tried with Mathlib as a
+    dependency, and the same system directories, from a fixed image. And a
+    file whose build depends on the date is still accepted. Closing that
+    means keeping each contribution's compiled module from the gate's own
+    build, for good and by digest, and never building the file again while
+    the toolchain and what it imports stay the same. That is storage the
+    project must have somewhere (a branch, a release, an object store), and
+    it would also end the rebuilding of everything merged since the last
+    job that could write the service's cache (§6.7).
 
 Decided: contribution files may import each other (§4.6); a contribution's id
 is its PR number, and an interface's is its PR number and name (§4.4); the
@@ -1345,7 +1436,10 @@ Status and link:
   a cycle), and is the term the first statement speaks of;
 - a selection the core accepts under any other policy is acyclic;
 - an unsolved, unrefuted root is on the work list;
-- after an excision, no remaining contribution imports a removed one.
+- after an excision, no remaining contribution imports a removed one;
+- removing what does not build takes every file of each pull request with
+  such a file and no file of any other, and beyond those only links and
+  records.
 
 Gate decision:
 

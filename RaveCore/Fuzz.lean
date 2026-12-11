@@ -241,6 +241,14 @@ def caseRound (seed : Nat) (r : Report) : Report := Id.run do
   for k in c.cs do
     r := r.check "excise_closed" seed (Checks.exciseClosed c.cs k.id)
     r := r.count "excise: cascade" ((exciseSet c.cs k.id).length > 1)
+  -- A tree for these contributions, and some of its files that did not build.
+  let files := ["rave.toml", "Spec/A.lean", "Link/R1.lean", "verified/R1.json"] ++
+    c.cs.flatMap fun k => [s!"Contrib/P{k.id}.lean", s!"Lib/P{k.id}/Aux.lean", s!"verified/P{k.id}.json"]
+  for k in c.cs do
+    let missing := ["Spec/A.lean", if k.id % 2 == 0 then s!"Contrib/P{k.id}.lean" else s!"Lib/P{k.id}/Aux.lean"]
+    r := r.check "remove_whole" seed (Checks.removeWhole files missing)
+    r := r.count "remove: a pull request that does not build goes whole"
+      ((removePaths files (prsOf missing)).length == 5)
   return r
 
 def prRound (seed : Nat) (r : Report) : Report := Id.run do

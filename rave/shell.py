@@ -178,14 +178,40 @@ def build(dir: Path, modules: list[str], timeout: float = 900, confine: bool = F
     `dir` and reads its dependencies at `deps` (see `run_confined`,
     `tree_reads`): that is for a tree with contributed code in it, whose
     build runs that code."""
+    rc, out = build_status(dir, modules, timeout, confine, deps)
+    return rc == 0, out
+
+
+def build_status(dir: Path, modules: list[str], timeout: float = 900, confine: bool = False,
+                 deps=OWN) -> tuple[int, str]:
+    """`build`, giving the exit status: `TIMED_OUT` if it had to be stopped."""
     if not modules:
-        return True, ""
+        return 0, ""
     cmd = ["lake", "build", *[f"+{m}" for m in modules]]
     if confine:
-        rc, out = run_confined(cmd, dir, timeout, writable=[dir], readable=tree_reads(dir, deps))
-    else:
-        rc, out = run_bounded(cmd, dir, timeout)
-    return rc == 0, out
+        return run_confined(cmd, dir, timeout, writable=[dir], readable=tree_reads(dir, deps))
+    return run_bounded(cmd, dir, timeout)
+
+
+def unbuilt(build: Path, modules: list[str]) -> list[str]:
+    """Those of `modules` the build directory `build` has no compiled file for."""
+    return [m for m in modules
+            if not (build / "lib" / "lean" / (m.replace(".", "/") + ".olean")).is_file()]
+
+
+def build_what_builds(dir: Path, modules: list[str], timeout: float = 900, deps=OWN) -> tuple[list[str], str]:
+    """Build `modules` in the tree `dir`, confined, and say which of them
+    did not get built, with the log of the last attempt. One module that
+    fails, or never ends, does not stop the others: the build is run again
+    on what is left until a run adds nothing."""
+    left, log = list(modules), ""
+    while left:
+        rc, log = build_status(dir, left, timeout, confine=True, deps=deps)
+        still = unbuilt(dir / ".lake" / "build", left) if plain_build_dir(dir) else left
+        if rc == 0 or set(still) == set(left):
+            return still, log
+        left = still
+    return [], log
 
 
 def link_tree(src: Path, dest: Path) -> None:

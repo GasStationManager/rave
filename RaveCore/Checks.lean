@@ -66,6 +66,14 @@ def workList (roots : List Iface) (cs : List Contribution) : Bool :=
   cs.all fun c => !(st.open_.contains c.provides && !dead cs c) ||
     c.requires.all fun r => solved cs r || refuted cs r || st.open_.contains r
 
+def removeWhole (files missing : List String) : Bool :=
+  let ids := prsOf missing
+  let gone := removePaths files ids
+  files.all fun f =>
+    match prOf f with
+    | some n => gone.contains f == ids.contains n
+    | none => !gone.contains f || hasPrefix "Link/" f || hasPrefix "verified/" f
+
 def exciseClosed (cs : List Contribution) (id : Nat) : Bool :=
   let gone := exciseSet cs id
   gone.contains id &&

@@ -15,7 +15,7 @@ inputs:
     description: A clone of the project whose remote `origin` is the shared repository
     default: ${{ github.workspace }}
   pr:
-    description: The pull request's number (gate), or the contribution to remove (excise)
+    description: The pull request's number (gate), or the contribution to remove (excise); `broken` removes every one that does not build
     default: ${{ github.event.pull_request.number }}
   author:
     description: The account the pull request is from (gate)
@@ -33,7 +33,7 @@ inputs:
   deps:
     description: The project's dependencies, fetched and built, as a directory to use as .lake/packages
   comment:
-    description: Whether to post the decision on the pull request
+    description: Whether to comment on pull requests (the decision; that a merged contribution no longer builds, or was removed)
     default: "true"
   token:
     description: Used to post the comment
@@ -116,7 +116,7 @@ runs:
         set +e
         echo "state=$state" >> "$GITHUB_OUTPUT"
         cd "$GITHUB_ACTION_PATH"
-        bot=(--hub "$HUB" --state "$state" --remote origin ${DEPS:+--deps "$DEPS"})
+        bot=(--hub "$HUB" --state "$state" --remote origin --written "$RUNNER_TEMP/rave-written.json" ${DEPS:+--deps "$DEPS"})
         case "$COMMAND" in
           gate)
             git -C "$HUB" fetch -q origin "+refs/pull/$PR/head:refs/rave/pr/$PR" || exit 2
@@ -132,7 +132,8 @@ runs:
             [ $rc -eq 0 ] && decision=ok || decision=failed
             ;;
           excise)
-            python3 -m rave excise "${bot[@]}" --pr "$PR" --reason "$REASON" | tee -a "$GITHUB_STEP_SUMMARY"; rc=${PIPESTATUS[0]}
+            if [ "$PR" = broken ]; then which=(--broken); else which=(--pr "$PR"); fi
+            python3 -m rave excise "${bot[@]}" "${which[@]}" --reason "$REASON" | tee -a "$GITHUB_STEP_SUMMARY"; rc=${PIPESTATUS[0]}
             [ $rc -eq 0 ] && decision=ok || decision=failed
             ;;
           status)
@@ -161,3 +162,21 @@ runs:
         if [ "$COMMENT" = true ]; then
           gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -F body=@"$RUNNER_TEMP/rave-report.md" --silent
         fi
+
+    # A merged contribution found not to build, or removed: say so where its
+    # author will see it, on the pull request it came in.
+    - name: Notify
+      if: always() && inputs.comment == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+      run: |
+        notes="$RUNNER_TEMP/rave-notices"; rm -rf "$notes"; mkdir -p "$notes"
+        [ -f "$RUNNER_TEMP/rave-written.json" ] || exit 0
+        python3 "$GITHUB_ACTION_PATH/.github/report.py" --notices "$RUNNER_TEMP/rave-written.json" "$notes"
+        for f in "$notes"/*.md; do
+          [ -e "$f" ] || continue
+          n=$(basename "$f" .md)
+          cat "$f" >> "$GITHUB_STEP_SUMMARY"
+          gh api "repos/$GITHUB_REPOSITORY/issues/$n/comments" -F body=@"$f" --silent || echo "::warning::could not comment on #$n"
+        done

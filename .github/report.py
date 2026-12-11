@@ -19,5 +19,45 @@ def report(path: str) -> str:
     return f"{line}\n\n<details><summary>record</summary>\n\n```json\n{record}\n```\n\n</details>\n"
 
 
+REVISE = ("Files on main are never edited. To put it right, open a new pull request with the "
+          "contribution corrected; it is gated like any other.")
+
+
+def notices(path: str) -> dict[int, str]:
+    """What to tell on which pull request, given the ledger entries a run
+    made: that a merged contribution no longer builds, or was removed."""
+    try:
+        with open(path) as f:
+            entries = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    out: dict[int, list[str]] = {}
+    for e in entries:
+        if e.get("event") == "broken":
+            log = (e.get("log_tail") or "").replace("```", "` ` `")[-1500:]
+            mods = ", ".join(f"`{m}`" for m in e.get("modules", []))
+            head = f"**rave**: this contribution no longer builds on main ({mods}, at `{e['at'][:12]}`). "
+            if e.get("imports"):
+                on = ", ".join(f"#{n}" for n in e["imports"])
+                why = f"It imports {on}, which no longer builds. "
+            else:
+                why = ("It built when it was merged, so its build depends on something that has changed "
+                       "since: the machine it runs on, or the time. ")
+            out.setdefault(e["pr"], []).append(
+                head + why + "Until it builds again it counts for nothing, and a maintainer may remove it.\n\n"
+                f"{REVISE}\n\n<details><summary>end of the build log</summary>\n\n```\n{log}\n```\n\n</details>\n")
+        elif e.get("event") == "excised":
+            for n in e.get("removed", []):
+                why = "" if n == e.get("pr") or e.get("pr") is None else f" with P{e['pr']}, which it imports"
+                out.setdefault(n, []).append(
+                    f"**rave**: this contribution was removed from main{why} "
+                    f"(`{e['commit'][:12]}`): {e.get('reason', '')}\n\n{REVISE}\n")
+    return {n: "\n".join(texts) for n, texts in out.items()}
+
+
 if __name__ == "__main__":
-    print(report(sys.argv[1]))
+    if sys.argv[1] == "--notices":
+        for n, text in notices(sys.argv[2]).items():
+            open(f"{sys.argv[3]}/{n}.md", "w").write(text)
+    else:
+        print(report(sys.argv[1]))

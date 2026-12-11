@@ -42,6 +42,8 @@ class Bot:
         self.ledger_path = self.state / "ledger.jsonl"
         self.state.mkdir(parents=True, exist_ok=True)
         self._guard, self._held = threading.RLock(), {}
+        #: The entries this bot has written, for whoever reports them.
+        self.written: list[dict] = []
         #: Called with the PR number after the gate and before the merge.
         self.before_merge = lambda pr: None
 
@@ -82,6 +84,7 @@ class Bot:
                      **fields}
             with open(self.ledger_path, "ab") as f:
                 f.write(json.dumps(entry, sort_keys=True).encode() + b"\n")
+            self.written.append(entry)
             return entry
 
     def open_pr(self, author: str, number: int | None = None) -> int:
@@ -112,7 +115,8 @@ class Bot:
             for line in reversed(log.splitlines()):
                 commit, parents, when, subject = line.split("\0", 3)
                 parents = parents.split()
-                kind = re.fullmatch(r"(Merge|Excise) P([1-9][0-9]*)(: .*)?|Link R[1-9][0-9]*: .*", subject)
+                kind = re.fullmatch(r"(Merge) P([1-9][0-9]*)|Excise P[1-9][0-9]*(, P[1-9][0-9]*)*: .*"
+                                    r"|Link R[1-9][0-9]*: .*", subject)
                 if commit in known or not kind or not parents or time.time() - int(when) < grace:
                     continue
                 entry = {"commit": commit, "base": parents[0], "subject": subject}
@@ -147,12 +151,13 @@ class Bot:
         return (m.is_file() and (self.cache / commit).is_dir()
                 and json.loads(m.read_text()) == shell.artifacts(self.cache / commit))
 
-    def _keep(self, dir: Path, commit: str) -> Path:
+    def _keep(self, dir: Path, commit: str, replace: bool = False) -> Path:
         """Keep the build directory of the tree `dir` as the build of
-        `commit`: its plain files, copied."""
+        `commit`: its plain files, copied. A build already kept stays,
+        unless `replace`."""
         dest = self.cache / commit
         with self._lock("state"):
-            if self._intact(commit):
+            if self._intact(commit) and not replace:
                 return dest
             shell.remove(dest)
             tmp = shell.fresh_dir(self.work)
@@ -166,28 +171,74 @@ class Bot:
             tmp.rename(dest)
         return dest
 
-    def built(self, commit: str) -> Path:
+    def built(self, commit: str, again: bool = False) -> Path:
         """The build directory of `commit`'s tree. Compiled files are reused
         from an ancestor's build when the tree only grew since, and only if
-        they are as the bot left them."""
+        they are as the bot left them.
+
+        A contributed module that does not build is left out, and so is what
+        imports it: the build is of everything that builds. One merged file
+        that fails or never ends, on this machine or from this day on, then
+        costs the project that file and not its main. What a kept build left
+        out is not tried again, unless `again`. The project's own modules
+        must build."""
         dest = self.cache / commit
-        if self._intact(commit):
+        if self._intact(commit) and not (again and self.unbuilt(commit)):
             return dest
         files = self.hub.files(commit)
+        modules, skip = shell.modules_in(files), set()
         tmp = shell.fresh_dir(self.work)
         try:
             self.hub.export(commit, tmp)
-            for anc in self.hub.out("rev-list", "--first-parent", "-n", "50", commit).split()[1:]:
+            for anc in self.hub.out("rev-list", "--first-parent", "-n", "50", commit).split()[0 if again else 1:]:
                 if self._intact(anc) and set(self.hub.files(anc)) <= set(files):
                     shell.artifacts(self.cache / anc, copy_to=tmp / ".lake" / "build")
+                    if not again:
+                        skip = set(self.unbuilt(anc))
                     break
             self._give_deps(tmp)
-            ok, log = shell.build(tmp, shell.modules_in(files), self.build_timeout, confine=True, deps=self.deps)
-            if not ok:
-                raise ShellError(f"main does not build at {commit}:\n{log[-2000:]}")
-            return self._keep(tmp, commit)
+            _, log = shell.build_what_builds(tmp, [m for m in modules if m not in skip],
+                                             self.build_timeout, deps=self.deps)
+            if not shell.plain_build_dir(tmp):
+                raise ShellError(f"the build of {commit} replaced its build directory by a link")
+            missing = shell.unbuilt(tmp / ".lake" / "build", modules)
+            own = [m for m in missing if m.split(".")[0] not in shell.CONTRIBUTED]
+            if own:
+                raise ShellError(f"main does not build at {commit}: {', '.join(own)}\n{log[-2000:]}")
+            dest = self._keep(tmp, commit, replace=again)
+            self._note_broken(commit, files, missing, log)
+            return dest
         finally:
             shell.remove(tmp)
+
+    def unbuilt(self, commit: str) -> list[str]:
+        """The modules of `commit` that its kept build does not hold."""
+        return shell.unbuilt(self.cache / commit, shell.modules_in(self.hub.files(commit)))
+
+    def _broken(self, files: list[str], missing: list[str]) -> dict:
+        """Which pull requests the modules `missing` came with."""
+        paths = [f for f in files if f.endswith(".lean") and shell.module_of(f) in set(missing)]
+        return {"modules": sorted(missing), **core({"op": "remove", "base_files": files, "missing": paths})}
+
+    def _note_broken(self, commit: str, files: list[str], missing: list[str], log: str) -> None:
+        """One ledger entry for each pull request first seen not to build."""
+        if not missing:
+            return
+        with self._lock("state"):
+            noted = {e["pr"] for e in self.ledger() if e["event"] == "broken"}
+            broken = self._broken(files, missing)["removed"]
+            for pr in broken:
+                if pr not in noted:
+                    mine = [m for m in missing if f"P{pr}" in m.split(".")]
+                    # Which other broken pull requests its files import: a
+                    # file that imports one that does not build has no fault
+                    # of its own to show.
+                    text = b"\n".join(self.hub.read(commit, f) for f in files
+                                      if f.endswith(".lean") and shell.module_of(f) in mine).decode(errors="replace")
+                    named = {int(n) for n in re.findall(r"^\s*(?:public\s+|meta\s+)*import\s+(?:all\s+)?\w+\.P(\d+)\b",
+                                                        text, re.M)}
+                    self.record("broken", pr=pr, author=self.author_of(pr), at=commit, modules=mine,
+                                imports=sorted(named & set(broken) - {pr}), log_tail=log[-2000:])
 
     def _search_path(self, commit: str) -> str:
         return shell.search_path(self.built(commit), self.deps)
@@ -267,19 +318,25 @@ class Bot:
         main = main or self.hub.rev(self.main)
         cfg = self.hub.config(main)
         files = self.hub.files(main)
-        mods = [m for m in shell.modules_in(files) if m.startswith("Contrib.")]
+        missing = shell.unbuilt(self.built(main), shell.modules_in(files))
+        mods = [m for m in shell.modules_in(files) if m.startswith("Contrib.") and m not in missing]
         probes = shell.probe(self._search_path(main), mods, cfg.get("gate", {}), self.build_timeout)
         reply = core({"op": "manifests", "roots": cfg.get("roots", []), "base_files": files,
                       "config": cfg.get("gate", {}), "probes": probes})
         return {"main": main, "roots": cfg.get("roots", []), "files": files,
-                "config": cfg.get("gate", {}), **reply}
+                "config": cfg.get("gate", {}), "broken": self._broken(files, missing), **reply}
 
-    def status(self, level: str = "compiled") -> dict:
+    def status(self, level: str = "compiled", again: bool = False) -> dict:
+        """What is solved and what is open, over the contributions that
+        build. With `again`, those that did not are tried once more first."""
+        if again:
+            self.built(self.hub.rev(self.main), again=True)
         c = self.contributions()
         reply = core({"op": "status", "roots": c["roots"], "contributions": c["contributions"],
                       "level": level})
         return {"main": c["main"], "level": level, "roots": c["roots"],
-                "contributions": c["contributions"], "unreadable": c["refused"], **reply}
+                "contributions": c["contributions"], "unreadable": c["refused"],
+                "broken": c["broken"], **reply}
 
     # ---- link -----------------------------------------------------------
 
@@ -507,16 +564,28 @@ class Bot:
 
     # ---- excision -------------------------------------------------------
 
-    def excise(self, pr: int, reason: str) -> dict:
-        """Remove a contribution and everything that imports it."""
+    def excise(self, pr: int | None, reason: str) -> dict:
+        """Remove a contribution and everything that imports it. With no
+        `pr`: remove every pull request with a file that does not build.
+
+        A pull request that does not build is removed whole, since nothing
+        can be read off it. What imported it does not build either; it
+        stays, listed as broken, until it is removed the same way."""
         c = self.contributions()
-        main = c["main"]
-        reply = core({"op": "excise", "contributions": c["contributions"], "id": pr,
-                      "base_files": c["files"]})
+        main, broken = c["main"], c["broken"]["removed"]
+        if pr is None or pr in broken:
+            reply = core({"op": "remove", "base_files": c["files"], "ids": broken if pr is None else [pr]})
+        else:
+            reply = core({"op": "excise", "contributions": c["contributions"], "id": pr,
+                          "base_files": c["files"]})
+        if not reply["removed"]:
+            return {**reply, "commit": None}
         tree = self.hub.edit_tree(main, {}, reply["paths"])
-        commit = self.hub.commit_tree(tree, [main], f"Excise P{pr}: {reason}")
+        names = ", ".join(f"P{n}" for n in reply["removed"])
+        commit = self.hub.commit_tree(tree, [main], f"Excise {names}: {reason}")
         if not self.hub.cas(self.main, commit, main):
             raise ShellError("main moved while excising; try again")
         self.record("excised", pr=pr, removed=reply["removed"], paths=reply["paths"],
-                    reason=reason, base=main, commit=commit)
+                    reason=reason, base=main, commit=commit,
+                    authors={str(n): self.author_of(n) for n in reply["removed"]})
         return {**reply, "commit": commit}

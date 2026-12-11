@@ -165,6 +165,12 @@ def handle (j : Json) : Except String Json := do
     let removed := exciseSet cs (← field j "id")
     return Json.mkObj [("removed", toJson removed),
       ("paths", toJson (excisePaths (← fieldD j "base_files" []) removed))]
+  | "remove" =>
+    -- Pull requests removed whole: those named, and those a file of which
+    -- is among `missing` (it did not build).
+    let files : List String ← fieldD j "base_files" []
+    let ids : List Nat := ((← fieldD j "ids" ([] : List Nat)) ++ prsOf (← fieldD j "missing" [])).eraseDups
+    return Json.mkObj [("removed", toJson ids), ("paths", toJson (removePaths files ids))]
   | "selfcheck" =>
     let r := Fuzz.run (← fieldD j "seed" 1) (← fieldD j "n" 1000)
     return Json.mkObj [("ok", r.failures.isEmpty), ("failures", toJson r.failures),

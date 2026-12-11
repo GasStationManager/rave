@@ -67,12 +67,17 @@ directory of its own:
     python3 -m rave status --hub HUB --state DIR
     python3 -m rave link   --hub HUB --state DIR --root Spec.PayAll
     python3 -m rave program --hub HUB --state DIR --revision K
-    python3 -m rave excise --hub HUB --state DIR --pr N --reason TEXT
+    python3 -m rave excise --hub HUB --state DIR (--pr N | --broken) --reason TEXT
 
 `submit --dry-run` is the gate alone: what a contributor runs before
 offering a commit. `link` also generates the root's program, if `rave.toml`
 names one, and leaves it under `DIR/programs/R<k>/` once the link is on main. `program` builds it
 again from main alone and compares it with what the link recorded.
+
+A merged file that later stops building (its build looked at the machine or
+the clock) does not stop the project: `status` lists it as broken, the gate
+and links go on without it, and `excise --broken` removes it with what
+imports it (DESIGN §6.8).
 
 **On GitHub.** A project needs one workflow file, `examples/github/rave.yml`,
 copied to `.github/workflows/` on its main branch. Each pull request is then
@@ -81,7 +86,8 @@ is posted on the pull request; the ledger is kept on the branch
 `rave-ledger`. The bot's commands take `--remote origin` for this: `--hub`
 is then a clone, main is moved on the remote, and the ledger is read from
 and pushed to it. The other commands (status, link, excise) are run by hand
-from the Actions tab. This has run on real pull requests of a test
+from the Actions tab. When a merged contribution is found not to build, or
+is removed, the job says so on the pull request it came in. This has run on real pull requests of a test
 repository; pull requests from forks and projects with dependencies have
 not (DESIGN §6.7).
 

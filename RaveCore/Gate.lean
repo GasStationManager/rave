@@ -390,6 +390,25 @@ def excisePaths (files : List String) (ids : List Nat) : List String :=
   files.filter fun f =>
     hasPrefix "Link/" f || hasPrefix "verified/R" f || ids.any fun id => f == s!"Contrib/P{id}.lean" || f == s!"verified/P{id}.json"
 
+/-- The pull request a contributed file came with. -/
+def prOf (path : String) : Option Nat :=
+  (parseTarget path).map Target.number
+
+/-- The pull requests that some file among `paths` came with. -/
+def prsOf (paths : List String) : List Nat :=
+  (paths.filterMap prOf).eraseDups
+
+/-- What goes when pull requests are removed whole: every file they added,
+of whatever kind, their records, and every link file. This is the removal
+for contributions that do not build: nothing can be read off them, so
+nothing of theirs is kept. What imported them does not build either, and is
+removed the same way. -/
+def removePaths (files : List String) (ids : List Nat) : List String :=
+  files.filter fun f =>
+    hasPrefix "Link/" f || hasPrefix "verified/R" f ||
+    (match prOf f with | some n => ids.contains n | none => false) ||
+    ids.any fun id => f == s!"verified/P{id}.json"
+
 /-! ## The link file -/
 
 def moduleTarget (module : String) : Option Target :=

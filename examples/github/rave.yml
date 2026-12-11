@@ -23,7 +23,7 @@ on:
       root:
         description: "link: the root, for example Spec.PayAll"
       pr:
-        description: "excise: the number of the contribution to remove"
+        description: "excise: the number of the contribution to remove, or the word broken for every one that does not build"
       reason:
         description: "excise: why"
   # A pull request's job may read what the service keeps between jobs (the

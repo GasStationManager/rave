@@ -82,6 +82,15 @@ def work_list_open_stmt : Prop :=
   ∀ (roots : List Iface) (cs : List Contribution) (i : Iface), i ∈ (status roots cs).open_ →
     solved cs i = false ∧ refuted cs i = false
 
+/-- Removing the pull requests whose files did not build takes every file
+of each such pull request, no file of another, and outside the contributed
+directories only links and records. -/
+def remove_whole_stmt : Prop :=
+  ∀ (files missing : List String) (f : String), f ∈ files →
+    (∀ n, prOf f = some n → (f ∈ removePaths files (prsOf missing) ↔ n ∈ prsOf missing)) ∧
+    (prOf f = none → f ∈ removePaths files (prsOf missing) →
+      hasPrefix "Link/" f = true ∨ hasPrefix "verified/" f = true)
+
 /-- After an excision no remaining contribution imports a removed one. -/
 def excise_closed_stmt : Prop :=
   ∀ (cs : List Contribution) (id : Nat) (c : Contribution), c ∈ excise cs id →
