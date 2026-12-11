@@ -1110,6 +1110,17 @@ Each has a proposed default for version 1.
     another, and whose own term is not, is not covered. Whether it should
     be is a question about credit (§9), deferred with the rest.
 
+13. One C file per program. Lean's compiler emits one C file per module,
+    and the build compiles them separately and keeps the objects. The
+    generator rebuilds all contributed definitions a root reaches in one
+    module, so they become one C file, compiled in one step and not reused
+    between links. (The trusted modules beside it are compiled per module
+    as usual.) Splitting it by contribution would restore parallel and
+    incremental compilation, at the cost of a change to the generator.
+    Default: leave it until the cost is measured on a large code base. The
+    link's Lean file is not a concern: over 1,000 contributions it
+    elaborates in 1.4 s.
+
 Decided: contribution files may import each other (§4.6); a contribution's id
 is its PR number, and an interface's is its PR number and name (§4.4); the
 ledger is kept outside the project repository (§9), verification records
