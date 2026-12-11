@@ -80,9 +80,10 @@ gated by a job on a hosted runner and merged by it if accepted; the decision
 is posted on the pull request; the ledger is kept on the branch
 `rave-ledger`. The bot's commands take `--remote origin` for this: `--hub`
 is then a clone, main is moved on the remote, and the ledger is read from
-and pushed to it. This has run against a stand-in repository
-(`tests/test_remote.py`, and the `action` job of `.github/workflows/ci.yml`)
-and not yet on real pull requests (DESIGN §6.7).
+and pushed to it. The other commands (status, link, excise) are run by hand
+from the Actions tab. This has run on real pull requests of a test
+repository; pull requests from forks and projects with dependencies have
+not (DESIGN §6.7).
 
 A project that requires other packages (Mathlib) needs them prepared once,
 for the manifest on main, in a tree where no contributed code is built: for

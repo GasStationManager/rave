@@ -887,15 +887,39 @@ in the ledger, gates again and merges on the new main; its ledger entries
 land after the other job's with the chain intact; a push to a remote that
 is gone is an error.
 
-Not run: any of this on real pull requests. That leaves the event that
-starts the job, the token's rights, the comment on the pull request, pull
-requests from forks, and a branch rule that lets only the job push to main.
-Known gaps: a job stopped between its push of main and its push of the
-ledger leaves a merge with no ledger entry (G3's watch, §6.4, reports it;
-nothing repairs it yet); a project's dependencies (§6.3) must be prepared
-in the job before the action runs, and no workflow does that yet; the gate
-and the push run in one job, where two jobs would keep the token off the
-machine that built contributed code.
+Measured on real pull requests, in a private test repository holding the
+toy project and the one workflow file: ten pull requests, opened singly and
+up to five at a time. Accepted ones were merged by the job and show as
+merged on the service; refused ones got a failed check; each got the
+decision as a comment; a refused one was accepted after a second push. A
+build that listed what it could see of the runner saw the toolchain, the
+gate's executables and its own tree, and of the environment seven harmless
+variables: not the job's checkout, where the token is, and no variable of
+the job. A link started by hand was judged by `lake comparator` in the job
+and committed with its record; an excision by hand removed a contribution.
+A job takes about 50 seconds from nothing and about 40 with what the
+service kept, of which the gate itself is under 5.
+
+What the real service showed and the stand-in had not:
+
+- Two jobs pushed the ledger at the same moment, and the service refused
+  one in words the bot did not know. The job failed after its merge and its
+  ledger entries were lost. Whether a failed push lost a race is now read
+  off the remote's ref, not off the message.
+- So a merge with no ledger entry does happen. A job now starts by noting
+  the bot's commits on main that have no entry (`recovered`: the commit,
+  its parents, its subject), once they are ten minutes old. It cannot say
+  who the pull request was from.
+- A pull request's job may read what the service keeps between jobs and
+  may not write it. The workflow therefore has a daily run, and the by-hand
+  runs, which write it.
+- A contribution whose build depends on the machine (§12, item 14).
+
+Not run: pull requests from forks, a branch rule that lets only the job
+push to main, and a project with dependencies (§6.3), which must be
+prepared in the job before the action runs. Known gap: the gate and the
+push run in one job, where two jobs would keep the token off the machine
+that built contributed code.
 
 ## 7. What the checker does not settle
 
@@ -1031,7 +1055,7 @@ function defined by well-founded recursion, derived from its checked term,
 compiled and run (§12, item 6).
 
 Build-order steps 1 and 2 (§14), on Lean v4.36.0, a toy project with four
-roots (`tests/`, 43 tests, about twelve minutes; two more are skipped unless
+roots (`tests/`, 45 tests, about twelve minutes; two more are skipped unless
 asked for):
 
 - The core's checks (§13.3) on 3,000 generated projects and 6,000 generated
@@ -1108,7 +1132,8 @@ asked for):
   fail the build; a tree whose link to the dependencies was pointed
   elsewhere, with nothing of that place given to what runs next.
 - The bot as jobs that share only a remote repository
-  (`tests/test_remote.py`, §6.7).
+  (`tests/test_remote.py`, §6.7), and as jobs of a real repository on ten
+  real pull requests (§6.7).
 - A hosted runner (`.github/workflows/ci.yml`): on GitHub's stock Ubuntu
   runner (2 cores, 7 GB) `bwrap` works as the runner comes, with no
   setup; rave builds in 47 s including the toolchain download, and this
@@ -1233,6 +1258,18 @@ source in a build that cannot be interfered with, by restricting what
 contribution files may import and refusing every command that runs code
 before anything is elaborated. It would have split each contribution into a
 restricted code file and a proof file, and is not needed.
+
+14. A contribution whose build depends on where or when it runs. Building
+    a file runs its code, and that code can look at the machine or the
+    clock. One of the test pull requests of §6.7 built only where a certain
+    directory exists; the gate's runner had it, so it was merged, and main
+    then did not build on a machine without it. A file that stops building
+    after a date would do the same to every machine. Kept builds hide this
+    until they are gone. And the bot's remedy does not work then: excision
+    reads the contributions off a build of main, so it fails with main.
+    Needed: excision, and a gate, that go on when some contribution does
+    not build, treating it as broken instead of treating main as broken.
+    Not built.
 
 ## 13. Implementation
 
@@ -1401,9 +1438,9 @@ the Lean kernel and compiler, the strong-tier tools, GitHub.
    against the root interface with `lake comparator`; the link is reproduced
    from the recorded contribution ids alone. Comparator accepts a definition
    that is not a proposition, which the design depended on.
-3. **The bot as a CI job** (§6.7). Built and run against a stand-in
-   remote, on a hosted runner. Next: a project repository with real pull
-   requests.
+3. **The bot as a CI job** (§6.7). Built, and run on real pull requests
+   of a test repository. Open: forks, dependencies, and a main that does
+   not build (§12, item 14).
 4. **`rave submit`** from hole-style files, with `vibe` as the first client.
 5. **Orchestrator adapter**: an open interface as the root goal of a private
    swarm.
