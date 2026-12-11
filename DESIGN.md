@@ -1073,7 +1073,10 @@ A state is shown by a mark and a word as well as a colour. The same main
 gives the same three files, so a job that finds them there writes nothing.
 The branch shares no history with main and is only moved forward along
 main: a job that read an older main does not put it back. The gate's
-comment on a pull request links to it.
+comment on a pull request links to it. Run on the test repository of
+§6.7: a pull request with a plan and the interface it needs was merged,
+and the same job put the three files on the branch, with that interface
+on the work list.
 
 A sound plan with a circular or needlessly strong requirement can sit
 unrefuted indefinitely, and its requirements stay on the work list. If such
@@ -1222,7 +1225,7 @@ function defined by well-founded recursion, derived from its checked term,
 compiled and run (§12, item 6).
 
 Build-order steps 1 and 2 (§14), on Lean v4.36.0, a toy project with four
-roots (`tests/`, 55 tests, about fifteen minutes; two more are skipped unless
+roots (`tests/`, 56 tests, about fifteen minutes; two more are skipped unless
 asked for):
 
 - The core's checks (§13.3) on 3,000 generated projects and 6,000 generated
