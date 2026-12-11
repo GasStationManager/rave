@@ -41,18 +41,19 @@ whose plan mode is the same idea in hole form.
 | `tests/` | a toy project and its scripted contributors |
 | `examples/lean/` | the small Lean files behind the design's measured claims |
 | `experiments/codegen/` | an earlier experiment on generating code apart from the build, replaced by `rave-gen` |
-| `experiments/mathlib/` | programs for a project that depends on Mathlib, driven by hand; the bot does not handle dependencies yet |
+| `experiments/mathlib/` | a project that depends on Mathlib: its roots judged and given programs, by hand (`run.py`) and through the bot (`tests/test_mathlib.py`) |
 
 ## Running it
 
 Needs Lean v4.36.0 (through `elan`), Python 3.11 or later and git 2.38 or
 later. The strong tier also needs `bwrap` (the `bubblewrap` package); without
-it links are made at level `compiled`, its tests are skipped, and the
-exporter and the generator run unconfined.
+it links are made at level `compiled`, its tests are skipped, builds of
+contributed code are not confined, and a project with dependencies is
+refused.
 
     lake build                                   # rave-core, rave-probe, rave-export, rave-gen
     python3 -m rave selfcheck                    # the core's checks on generated cases
-    python3 -m unittest discover -s tests        # the toy project, about seven minutes
+    python3 -m unittest discover -s tests        # the toy project, about six minutes
     cd examples/lean && ./check.sh               # the design's measured claims
 
 The local bot works on a bare repository that holds a project (see
@@ -70,6 +71,13 @@ directory of its own:
 offering a commit. `link` also generates the root's program, if `rave.toml`
 names one, and leaves it under `DIR/programs/R<k>/`. `program` builds it
 again from main alone and compares it with what the link recorded.
+
+A project that requires other packages (Mathlib) needs them prepared once,
+for the manifest on main, in a tree where no contributed code is built: for
+Mathlib, `lake update` in a directory holding the project's `lakefile.toml`,
+`lake-manifest.json` and `lean-toolchain`. Every bot command then takes
+`--deps DIR`, with DIR that tree's `.lake/packages`. Builds of contributed
+code can read it and cannot write to it.
 
 A contribution is one file, `Contrib/P<n>.lean`, where `n` is the number of
 its pull request. Its claim is the type of `Contrib.P<n>.term`:

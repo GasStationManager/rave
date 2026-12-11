@@ -568,13 +568,26 @@ Elaborating a Lean file runs arbitrary code. So:
 - `Spec/`, `rave.toml`, the build files and the workflows are protected by
   the scope rule (§6.1): a PR may only add files in three directories.
 
-The local bot of build-order step 1 has no sandbox for builds. It runs a
-build in its own process group under a time limit, kills the group
-afterwards, and compares the compiled files of main before and after. That
-catches a build that rewrites main's compiled files; it does not confine
-one. The two programs that read a build's output or the text made from it
-(the exporter and the generator, §6.6) do run confined when `bwrap` is
-installed: read-only file system but for their output directory, no network.
+The local bot confines a build of contributed code when `bwrap` is
+installed: the build can write to its own tree and nowhere else, and has no
+network. It can still read the machine's files; a deployment needs more than
+this. It also runs each build in its own process group under a time limit,
+kills the group afterwards, and compares the compiled files of main before
+and after, which catches a build that rewrites main's compiled files inside
+its tree. The exporter and the generator (§6.6) are confined the same way,
+to their output directory. Without `bwrap` nothing is confined, and a
+project with dependencies is refused (below).
+
+**Dependencies.** A project that requires other packages (Mathlib) has
+their versions pinned in its manifest, which is a protected file. The
+operator fetches and builds them once and tells the bot where they are
+(`--deps`). They are trusted as the toolchain is. A tree with contributed
+code in it gets them as a link to that directory, and since its builds are
+confined to the tree, it can read them and cannot change them. The one tree
+without contributed code (§5.5 step 3) has them as files of its own and
+builds their object code there, once. Measured: a contributed build that
+writes into a dependency, into the bot's ledger or anywhere else outside
+its tree fails, and the contribution is refused.
 
 ### 6.4 What the gate assumes about Git and GitHub
 
@@ -869,7 +882,8 @@ its plan and link on the standard three axioms and its two runs; one level of
 absence under the namespace rule (`examples/lean/clash/`).
 
 Build-order steps 1 and 2 (§14), on Lean v4.36.0, a toy project with four
-roots (`tests/`, 21 tests, about seven minutes):
+roots (`tests/`, 24 tests, about six minutes; two more are skipped unless
+asked for):
 
 - The core's checks (§13.3) on 3,000 generated projects and 6,000 generated
   PRs, with no failure, and with a count of how often each property's
@@ -912,25 +926,33 @@ roots (`tests/`, 21 tests, about seven minutes):
 - Three ways to make compiled code differ from the checked definition, on
   plain Lean files outside the gate (`examples/lean/UnsafeTwin.lean`,
   `TamperCompiled.lean`, `iotamper/`). These are what §6.6 answers.
-- A project that depends on Mathlib (`experiments/mathlib/`, outside the
-  bot): four linked roots, among them code that calls Mathlib's functions,
-  a proof by `simp` and `ring`, and a module that imports all of Mathlib
-  and computes with a range of its types. For each the judge accepts the
-  export (11 to 36 MB, 14 to 34 s under `--paranoid`), and the program is
-  generated, linked with Mathlib's code and runs: the last prints the same
-  18 lines as an ordinary build. A program is 139 to 171 MB and takes one
-  and a half to three minutes the first time, when the C of every Mathlib
-  module in scope is compiled, and 5 to 15 s after. With `import Mathlib`
-  alone a contributed file replaces its own function's stored code; the
-  ordinary build prints 42, the program 1.
+- A project that depends on Mathlib (`experiments/mathlib/`), first with
+  the exporter and the generator driven by hand: four linked roots, among
+  them code that calls Mathlib's functions, a proof by `simp` and `ring`,
+  and a module that imports all of Mathlib and computes with a range of its
+  types. For each the judge accepts the export (11 to 36 MB, 14 to 34 s
+  under `--paranoid`), and the program is generated, linked with Mathlib's
+  code and runs: the last prints the same 18 lines as an ordinary build. A
+  program is 139 to 171 MB and takes one and a half to three minutes the
+  first time, when the C of every Mathlib module in scope is compiled, and
+  5 to 15 s after.
+- The same project through the bot (`tests/test_mathlib.py`, run on
+  request: it needs Mathlib fetched), with the dependencies read-only to
+  contributed builds (§6.3): three roots gated, linked, judged and given
+  programs; a build that writes into Mathlib refused; a link's program
+  built again from main with the same digests. One of the roots uses a
+  library file that, with `import Mathlib` alone, replaces the code the
+  compiler stored for its own function. The gate accepts the file; an
+  ordinary build of main prints 42; the program prints 1. About 14 minutes.
+- Builds confined to their tree, on the toy project with a stand-in for
+  dependencies (`tests/test_deps.py`).
 - An earlier experiment with Lean's separate code generator
   (`experiments/codegen/`), which the generator of §6.6 replaced.
 
 Not tested: a real hosting service or CI; a sandbox for the gate's own build
 (Comparator brings its own); the strong tier per PR; interface tests; claims;
 nested plans (a plan applied to a plan) for specialization; frame conditions
-across an abstract callee; exception-heavy monad stacks in bundle form; a
-project with dependencies beyond `Std` run through the bot (§12 item 9);
+across an abstract callee; exception-heavy monad stacks in bundle form;
 a program of realistic size (the largest generated has 197 definitions) and
 a proof that reaches far into Mathlib (the largest export has 8,100
 declarations);
@@ -965,15 +987,15 @@ Each has a proposed default for version 1.
    `@[specialize]`, instance priorities) do not reach the generated program
    (§6.6). Carrying them over would mean deciding, for each, that it cannot
    change results. Default: leave them out until a program is too slow.
-9. Dependencies in the bot. The bot makes each tree from a plain export of
-   main, so a project that requires Mathlib would fetch and build it for
-   every pull request. Proposed: the operator prepares the dependencies
-   once, for the project's pinned manifest; the tree without contributed
-   code keeps them as its own files and its builds of their object code;
-   every tree where contributed code is built sees them read-only, which
-   makes a sandbox (`bwrap`) a requirement for such a project and not an
-   option. Also open: a program links every module in scope (171 MB with
-   all of Mathlib), not only those it reaches.
+9. Programs of a project with dependencies link every module in scope, used
+   or not: 171 MB with all of Mathlib. Linking only what the program
+   reaches means working out which modules' initialisers it needs.
+   Default: leave it.
+10. The extension list (§4.5) was measured on files that import `Init` and
+    `Std`. Mathlib adds extensions of its own (`@[simps]`, `@[to_additive]`,
+    `@[gcongr]`, `@[norm_num]` and others); a project that allows Mathlib
+    has to decide which of them contributions may use
+    (`gate.extra_extensions`). Not measured; the Mathlib test uses none.
 
 Decided: contribution files may import each other (§4.6); a contribution's id
 is its PR number, and an interface's is its PR number and name (§4.4); the
@@ -982,7 +1004,9 @@ inside it (§6.2); the core is written in Lean and the shell in Python (§13);
 library files are named by PR number and immutable (§5.4); file rules are
 checked on the compiled module (§4.5); the program of a root is generated
 from its checked terms where no contributed code runs, and is never taken
-from a build (§6.6). The alternative considered was to build code from
+from a build (§6.6); a project's dependencies are prepared by the operator
+and read-only to every build of contributed code (§6.3). For programs, the
+alternative considered was to build code from
 source in a build that cannot be interfered with, by restricting what
 contribution files may import and refusing every command that runs code
 before anything is elaborated. It would have split each contribution into a

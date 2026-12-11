@@ -22,9 +22,17 @@ MANIFEST = ".rave-compiled.json"
 
 class Bot:
     def __init__(self, hub: Path | str, state: Path | str, main: str = "refs/heads/main",
-                 build_timeout: float = 900):
+                 build_timeout: float = 900, deps: Path | str | None = None):
+        """`deps` is the project's dependencies, fetched and built by the
+        operator for the manifest on main: a directory to be used as
+        `.lake/packages`. A tree with contributed code in it sees it
+        read-only, which only a sandbox can ensure."""
         self.hub = Hub(hub)
         self.state = Path(state)
+        self.deps = Path(deps).resolve() if deps else None
+        if self.deps and shutil.which("bwrap") is None:
+            raise ShellError("a project with dependencies needs bwrap: without it a build of "
+                             "contributed code could write into them")
         self.main = main
         self.build_timeout = build_timeout
         self.cache = self.state / "cache"
@@ -66,6 +74,14 @@ class Bot:
 
     # ---- builds ---------------------------------------------------------
 
+    def _give_deps(self, dir: Path) -> None:
+        """Let a tree that will hold contributed code see the dependencies.
+        It gets a link, and its builds are confined to the tree itself."""
+        link = dir / ".lake" / "packages"
+        if self.deps and not link.is_symlink() and not link.exists():
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(self.deps)
+
     def _intact(self, dir: Path) -> bool:
         m = dir / MANIFEST
         return m.exists() and json.loads(m.read_text()) == shell.compiled(dir)
@@ -97,7 +113,8 @@ class Bot:
             if old.exists() and self._intact(old) and set(self.hub.files(anc)) <= set(files):
                 shutil.copytree(old / ".lake", tmp / ".lake", symlinks=True)
                 break
-        ok, log = shell.build(tmp, shell.modules_in(files), self.build_timeout)
+        self._give_deps(tmp)
+        ok, log = shell.build(tmp, shell.modules_in(files), self.build_timeout, confine=True)
         if not ok:
             shell.remove(tmp)
             raise ShellError(f"main does not build at {commit}:\n{log[-2000:]}")
@@ -139,7 +156,7 @@ class Bot:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(self.hub.git("cat-file", "blob", ch["blob"]).stdout)
                 t0 = time.monotonic()
-                ok, log = shell.build(cand, reply["modules"], self.build_timeout)
+                ok, log = shell.build(cand, reply["modules"], self.build_timeout, confine=True)
                 probes = shell.probe(cand, reply["modules"], request["config"], self.build_timeout) if ok else []
                 build = {"ok": ok, "seconds": round(time.monotonic() - t0, 2),
                          "log_tail": "" if ok else log[-2000:]}
@@ -212,14 +229,15 @@ class Bot:
         paranoid = bool(c["config"].get("paranoid", True))
         strong = {"ran": False, "accepted": None, "paranoid": paranoid, "log_tail": ""}
         program = None
-        dir, out, tdir = (shell.fresh_dir(self.work) for _ in range(3))
+        dir, out = (shell.fresh_dir(self.work) for _ in range(2))
         term = f"{plan['module']}.term"
         try:
             self.hub.export(main, dir)
+            self._give_deps(dir)
             for path, text in added.items():
                 (dir / path).parent.mkdir(parents=True, exist_ok=True)
                 (dir / path).write_text(text)
-            ok, log = shell.build(dir, [plan["module"]], self.build_timeout)
+            ok, log = shell.build(dir, [plan["module"]], self.build_timeout, confine=True)
             probes, todo = [], [plan["module"]] if ok else []
             while todo:
                 new = shell.probe(dir, todo, c["config"], self.build_timeout)
@@ -234,7 +252,7 @@ class Bot:
                 # From here on nothing is read from the build: the judge and
                 # the generator work in a tree that holds the specification
                 # alone, and the contributed terms reach them as text.
-                self._trusted(main, files, tdir)
+                tdir = self._trusted(main, files)
                 for path in (plan["challenge_path"], plan["comparator_path"]):
                     (tdir / path).parent.mkdir(parents=True, exist_ok=True)
                     (tdir / path).write_text(added[path])
@@ -251,7 +269,7 @@ class Bot:
                                   if i.split(".")[0] not in shell.CONTRIBUTED} | {entry["module"]})
                 program = self._program(out, tdir, imports, term, root, entry["run"], revision)
         finally:
-            for d in (dir, out, tdir):
+            for d in (dir, out):
                 shell.remove(d)
         result = {"root": root, "base": main, "revision": revision, "path": plan["path"],
                   "bindings": plan["bindings"], "strong": strong, "program": program, **check}
@@ -277,10 +295,34 @@ class Bot:
 
     # ---- programs -------------------------------------------------------
 
-    def _trusted(self, main: str, files: list[str], tdir: Path) -> None:
-        """Fill `tdir` with the part of main no contributor wrote."""
-        self.hub.export(main, tdir, [f for f in files if f.split("/")[0] == "Spec"
-                                     or f in shell.TRUSTED_FILES])
+    def _trusted(self, main: str, files: list[str]) -> Path:
+        """The tree that holds the part of main no contributor wrote, and
+        nothing else. It is kept between links, so the specification and the
+        dependencies' object code are built once. Only trusted steps write
+        to it: the judge, the generator and builds of the specification."""
+        tdir = self.state / "trusted"
+        keep = [f for f in files if f.split("/")[0] == "Spec" or f in shell.TRUSTED_FILES]
+        # Compiled files are kept only while the build files they were made
+        # under are the same.
+        made_under = hashlib.sha256(b"\0".join(
+            f.encode() + b"\0" + self.hub.read(main, f) for f in sorted(keep)
+            if f in shell.TRUSTED_FILES and f != "rave.toml")).hexdigest()
+        stamp = tdir / ".lake" / "rave-made-under"
+        if not stamp.exists() or stamp.read_text() != made_under:
+            shell.remove(tdir)
+        tdir.mkdir(parents=True, exist_ok=True)
+        for old in tdir.iterdir():
+            if old.name != ".lake":
+                shell.remove(old) if old.is_dir() else old.unlink()
+        self.hub.export(main, tdir, keep)
+        if not stamp.exists():
+            (tdir / ".lake").mkdir(exist_ok=True)
+            if self.deps:
+                # Its own files, not a link: the judge's sandbox does not
+                # follow one out of the tree.
+                shell.link_tree(self.deps, tdir / ".lake" / "packages")
+            stamp.write_text(made_under)
+        return tdir
 
     def _program(self, out: Path, tdir: Path, imports: list[str],
                  term: str, root: str, run: str, revision: int) -> dict:
@@ -312,20 +354,20 @@ class Bot:
         if f"Link/R{revision}.lean" not in files or not recorded or not recorded.get("run"):
             return {"ok": False, "reason": f"no program is recorded for link R{revision}"}
         module = f"Link.R{revision}"
-        dir, out, tdir = (shell.fresh_dir(self.work) for _ in range(3))
+        dir, out = (shell.fresh_dir(self.work) for _ in range(2))
         try:
             self.hub.export(main, dir)
-            ok, log = shell.build(dir, [module], self.build_timeout)
+            self._give_deps(dir)
+            ok, log = shell.build(dir, [module], self.build_timeout, confine=True)
             if not ok:
                 return {"ok": False, "reason": "the link does not build", "detail": log[-2000:]}
             ok, log = shell.export_root(dir, module, f"{module}.term", out, self.build_timeout)
             if not ok:
                 return {"ok": False, "reason": "the link could not be exported", "detail": log[-2000:]}
-            self._trusted(main, files, tdir)
-            program = self._program(out, tdir, recorded["imports"], f"{module}.term",
-                                    record["root"], recorded["run"], revision)
+            program = self._program(out, self._trusted(main, files), recorded["imports"],
+                                    f"{module}.term", record["root"], recorded["run"], revision)
         finally:
-            for d in (dir, out, tdir):
+            for d in (dir, out):
                 shell.remove(d)
         if program["ok"]:
             program["same"] = {k: program[k] == recorded.get(k)

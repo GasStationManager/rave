@@ -1,0 +1,21 @@
+backend = "lean"
+roots = ["Spec.Factor", "Spec.SumSq", "Spec.Report"]
+
+[[program]]
+root = "Spec.Factor"
+module = "Spec.FactorMain"
+run = "Spec.FactorMain.run"
+
+[[program]]
+root = "Spec.SumSq"
+module = "Spec.SumSqMain"
+run = "Spec.SumSqMain.run"
+
+[[program]]
+root = "Spec.Report"
+module = "Spec.ReportMain"
+run = "Spec.ReportMain.run"
+
+[gate]
+strong = "final"
+import_roots = ["Init", "Std", "Mathlib"]

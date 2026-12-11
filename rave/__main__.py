@@ -51,6 +51,8 @@ def main(argv: list[str] | None = None) -> int:
         p = sub.add_parser(name, help=help)
         p.add_argument("--hub", required=True, help="the shared repository")
         p.add_argument("--state", required=True, help="the bot's directory (ledger, builds)")
+        p.add_argument("--deps", help="the project's dependencies, prepared: a directory "
+                                      "used as .lake/packages (needs bwrap)")
         p.add_argument("--json", action="store_true")
         return p
 
@@ -82,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{k:8d}  {name}")
             print("failures:", r["failures"] or "none")
             return 0 if r["ok"] else 1
-        bot = Bot(a.hub, a.state)
+        bot = Bot(a.hub, a.state, deps=a.deps)
         if a.cmd == "open":
             out = {"pr": bot.open_pr(a.author)}
             text = str(out["pr"])

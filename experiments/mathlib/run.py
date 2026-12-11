@@ -8,8 +8,8 @@ WORKDIR gets a copy of `project/`, Mathlib with its prebuilt cache (about
 For each root: build the link, export its term, have the judge check the
 export in the second tree, generate the program there, run it.
 
-This drives the exporter and the generator directly. The bot is not
-involved: it cannot yet give a tree its dependencies (see README.md).
+This drives the exporter and the generator directly. The same project goes
+through the bot in tests/test_mathlib.py.
 """
 
 from __future__ import annotations

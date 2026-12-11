@@ -153,11 +153,24 @@ def run_bounded(cmd: list[str], cwd: Path, timeout: float, env: dict | None = No
     return rc, out.decode(errors="replace")
 
 
-def build(dir: Path, modules: list[str], timeout: float = 900) -> tuple[bool, str]:
+def build(dir: Path, modules: list[str], timeout: float = 900, confine: bool = False) -> tuple[bool, str]:
+    """Build `modules` in `dir`. With `confine`, the build can write nowhere
+    but `dir` and has no network (where `bwrap` is installed): that is for a
+    tree with contributed code in it, whose build runs that code."""
     if not modules:
         return True, ""
-    rc, out = run_bounded(["lake", "build", *[f"+{m}" for m in modules]], dir, timeout)
+    cmd = ["lake", "build", *[f"+{m}" for m in modules]]
+    rc, out = run_bounded(confined(cmd, dir, [dir]) if confine else cmd, dir, timeout)
     return rc == 0, out
+
+
+def link_tree(src: Path, dest: Path) -> None:
+    """`dest` as a copy of the tree `src`, sharing file contents where the
+    file system allows it."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if subprocess.run(["cp", "-al", str(src), str(dest)], capture_output=True).returncode != 0:
+        remove(dest)
+        shutil.copytree(src, dest, symlinks=True)
 
 
 def probe(dir: Path, modules: list[str], config: dict, timeout: float = 900) -> list[dict]:

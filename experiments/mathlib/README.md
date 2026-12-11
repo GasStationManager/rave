@@ -45,11 +45,16 @@ it compiles the C that Mathlib's cache ships for every module in scope.
 
 ## What this does not show
 
-- **The bot.** The script calls the exporter and the generator directly. The
-  bot builds each tree from a plain export of main, with no dependencies in
-  it, so on this project it would fetch and build Mathlib for every pull
-  request. It needs a prepared copy of the dependencies that it gives to
-  each tree, read-only where contributed code is built. Not built.
+- **The gate.** `run.py` calls the exporter and the generator directly, on
+  files written by hand. The same project goes through the bot, with the
+  dependencies read-only to contributed builds, in `tests/test_mathlib.py`:
+
+      RAVE_MATHLIB_PACKAGES=WORKDIR/project/.lake/packages \
+          python3 -m unittest discover -s tests -p test_mathlib.py
+
+  About 14 minutes. Not covered there or here: the attributes Mathlib adds
+  (`@[simps]`, `@[to_additive]` and others), which the gate's extension list
+  does not know (DESIGN.md §12 item 10).
 - **Size.** Every module in scope is linked, used or not, so a program is
   139 to 171 MB. Linking only what the program reaches would need the
   generator to work out which modules those are.

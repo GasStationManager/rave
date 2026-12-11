@@ -19,14 +19,15 @@ from rave.shell import Hub  # noqa: E402
 TOY = Path(__file__).parent / "toy"
 
 
-def make_project(dir: Path) -> tuple[Hub, Bot]:
+def make_project(dir: Path, source: Path = TOY, deps: Path | None = None) -> tuple[Hub, Bot]:
+    """A bare repository holding the files under `source`, and a bot for it."""
     path = dir / "hub.git"
     subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(path)], check=True)
     hub = Hub(path)
-    files = {str(f.relative_to(TOY)): f.read_bytes() for f in sorted(TOY.rglob("*")) if f.is_file()}
-    start = hub.commit_tree(hub.edit_tree(None, files, []), [], "toy project")
+    files = {str(f.relative_to(source)): f.read_bytes() for f in sorted(source.rglob("*")) if f.is_file()}
+    start = hub.commit_tree(hub.edit_tree(None, files, []), [], "project")
     hub.git("update-ref", "refs/heads/main", start)
-    return hub, Bot(path, dir / "state")
+    return hub, Bot(path, dir / "state", deps=deps)
 
 
 def offer(hub: Hub, base: str | None, add: dict[str, str] | None = None,
