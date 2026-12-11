@@ -959,6 +959,14 @@ nothing. Only the project's own modules (`Spec`) must build. Then:
   file that never ends costs its time limit once per machine, not once per
   job. `status --again` tries again, for a failure that was the machine's.
 
+Run on the real service (the test repository of §6.7): a pull request
+whose file reads the clock and builds for eight minutes only was merged,
+and so was one importing it. After the eight minutes a `status` run by
+hand, which had to build both, succeeded, listed both as broken, and left
+a comment on each pull request: on the first the build's own error, on the
+second that it imports the first. `excise` with `broken` then removed both
+in one commit and said so on each.
+
 **How a submitter revises.** Before the merge, by pushing to the pull
 request: every push is gated afresh, and a refusal says why (measured in
 §6.7). After the merge, by a new pull request with the corrected file; the
