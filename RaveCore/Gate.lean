@@ -177,7 +177,8 @@ inductive Code where
   -- scope
   | notMergeable | emptyPR | notAdded | fileMode | pathNotAllowed | wrongNumber | alreadyExists | mixedKind
   -- content
-  | buildFailed | buildTampered | strongRejected | probeMissing | notModule | kernelReplay | declaration | namespace_ | extension
+  | buildFailed | buildTampered | strongRejected | probeMissing | probeAmbiguous | notModule | kernelReplay | declaration
+  | namespace_ | extension
   | axioms | importNotAllowed | ifaceShape | termShape | unknownInterface | requiresBottom
   | setRefutation
   deriving Repr, BEq, DecidableEq
@@ -187,7 +188,8 @@ def Code.toString : Code → String
   | .pathNotAllowed => "path_not_allowed" | .wrongNumber => "wrong_number"
   | .alreadyExists => "already_exists" | .mixedKind => "mixed_kind"
   | .buildFailed => "build_failed" | .buildTampered => "build_tampered"
-  | .strongRejected => "strong_rejected" | .probeMissing => "probe_missing" | .notModule => "not_module"
+  | .strongRejected => "strong_rejected" | .probeMissing => "probe_missing"
+  | .probeAmbiguous => "probe_ambiguous" | .notModule => "not_module"
   | .kernelReplay => "kernel_replay" | .declaration => "declaration"
   | .namespace_ => "namespace" | .extension => "extension" | .axioms => "axioms"
   | .importNotAllowed => "import_not_allowed" | .ifaceShape => "iface_shape"
@@ -312,9 +314,17 @@ def fileRules (cfg : Config) (mod : String) (importOk : String → Bool) (p : Pr
   for i in p.imports do
     if !importOk i then throw ⟨.importNotAllowed, i⟩
 
+/-- The one probe of a module. Two answers for one module are no answer:
+the decision would depend on which is read. -/
+def probeOf (probes : List Probe) (mod : String) : Except Refusal Probe :=
+  match probes.filter (·.module == mod) with
+  | [p] => pure p
+  | [] => throw ⟨.probeMissing, mod⟩
+  | _ => throw ⟨.probeAmbiguous, mod⟩
+
 def checkModule (inp : GateInput) (t : Target) : Except Refusal Probe := do
   let mod := t.module
-  let some p := inp.probes.find? (·.module == mod) | throw ⟨.probeMissing, mod⟩
+  let p ← probeOf inp.probes mod
   fileRules inp.config mod (importAllowed inp.config t) p
   return p
 
@@ -403,6 +413,7 @@ that the rest of the build left them as they were (§5.5). Then the link's
 def checkLink (cfg : Config) (root : Iface) (module : String) (probes : List Probe) :
     Except Refusal Unit := do
   for p in probes do
+    let _ ← probeOf probes p.module
     if !p.found then throw ⟨.probeMissing, p.module⟩
     if !p.replayOk then throw ⟨.kernelReplay, p.module⟩
     let r := rootOf p.module
@@ -415,7 +426,7 @@ def checkLink (cfg : Config) (root : Iface) (module : String) (probes : List Pro
       let r := rootOf i
       if (r == "Spec" || r == "Link" || contributedRoots.contains r) &&
           !probes.any (·.module == i) then throw ⟨.probeMissing, i⟩
-  let some p := probes.find? (·.module == module) | throw ⟨.probeMissing, module⟩
+  let p ← probeOf probes module
   let some c := p.term | throw ⟨.termShape, s!"{module}.term is missing"⟩
   if c.kind != "def" && c.kind != "theorem" then throw ⟨.termShape, s!"term is a {c.kind}"⟩
   if !c.domains.isEmpty then throw ⟨.termShape, "the link still requires something"⟩

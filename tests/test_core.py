@@ -21,12 +21,15 @@ class Core(unittest.TestCase):
         for name in ["sound: something solved", "alarm", "root solved", "work list not empty",
                      "excise: cascade", "independence: both accepted", "accept contribution",
                      "accept interface", "accept library",
+                     "accept: a module with a compiler copy",
                      "link: a random selection is refused",
                      "control: first-merged cannot link a solved interface",
                      "control: same number, second PR refused after the first merges"]:
             self.assertGreater(c.get(name, 0), 100, name)
         refused = {k for k in c if k.startswith("refuse ")}
-        self.assertGreaterEqual(len(refused), 16, refused)
+        self.assertGreaterEqual(len(refused), 19, refused)
+        for code in ("declaration", "namespace", "not_module", "probe_missing", "probe_ambiguous"):
+            self.assertGreater(c.get(f"refuse {code}", 0), 20, code)
 
     def test_defaults_are_filled_in(self):
         c = shell.core({"op": "config", "config": {"extra_extensions": ["x"]}})

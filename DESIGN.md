@@ -966,7 +966,13 @@ asked for):
   antecedent was met. Two controls: selecting the first merged provider of
   each interface, in place of its witness, fails to link a solved interface
   over a thousand times in those projects, and a second PR under an already
-  merged number is refused.
+  merged number is refused. The generated PRs include modules with honest
+  compiler copies (2,910 accepted modules had one), six forgeries of a
+  copy, opaque and quotient declarations, a private name of another
+  module, a file that is not a module, and two probe answers for one
+  module; all of the latter are refused. Two more controls, run by hand: a
+  gate that takes any name ending in `._unsafe_rec` for a copy, and a gate
+  that reads the first of two answers, each fail the checks.
 - A project's life, through the real build: a plan with its interface, an
   identity plan merged before any fill, a fill, a library file, a fill that
   imports it, a second fill that imports the first, the benign corpus; status
@@ -1175,9 +1181,11 @@ Three pieces of Lean sit on the shell's side. None elaborates source text.
   is trusted, not proved, and is the largest trusted piece outside Lean
   itself: about 500 lines.
 
-### 13.3 What is stated and proved
+### 13.3 What is stated
 
-Each statement is a claim this document already makes in prose.
+Each statement is a claim this document already makes in prose, written as
+a proposition in `RaveCore/Statements.lean`. None is proved yet. Each is
+tested on generated inputs (§13.4).
 
 Status and link:
 
@@ -1197,7 +1205,20 @@ Gate decision:
 
 - an accepted PR changes no existing file and no protected path;
 - every interface an accepted contribution names exists;
-- an accepted contribution's declarations are in its own namespace.
+- an accepted contribution's declarations are in its own namespace;
+- every file of an accepted PR is a clean module (§4.5): it was found, is a
+  Lean module, and the kernel accepted it; its axioms, extension entries
+  and imports are among those allowed; it declares no axiom, no opaque
+  constant, and nothing unsafe except a compiler copy the probe confirmed,
+  named after a safe declaration of the same module of the right kind; its
+  private names are its own;
+- an accepted PR came with exactly one probe answer for each of its files.
+
+The last one is there because the others speak of every answer the gate
+was given about a module. With two answers for one module the gate used to
+read the first, and the namespace statement was false of such an input
+(found by generating it). The gate now refuses it (`probe_ambiguous`), in
+a link's probes as well; the shell does not send such input (§6.3).
 
 Independence:
 
@@ -1208,10 +1229,18 @@ This holds because everything a PR adds is named by its own number: its
 paths and its namespaces cannot meet another PR's. A project that refuses
 duplicate fills (§8.2) gives it up for two fills of one interface.
 
-The proofs use the same axiom whitelist the project imposes on contributions,
-and nothing else.
+The proofs, when written, are to use the same axiom whitelist the project
+imposes on contributions, and nothing else.
 
 Not yet stated, and next:
+
+- **The link check and its verdict** (`checkLink`, `judgeLink`): that an
+  accepted link's `term` has the root's type and no requirement left, that
+  every contributed module in its reach is clean on that build, and that
+  records are written only on the judge's acceptance and for the covered
+  contributions.
+- **Excision removes nothing without cause.** The check tests it; the
+  statement only says the result is closed under imports.
 
 - **Link realizability, end to end.** The statements above are about the
   core's model: a selection it accepts has a term. The file the bot writes

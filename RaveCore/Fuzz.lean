@@ -71,9 +71,25 @@ def cfg : Config :=
   { axioms := ["propext", "Quot.sound"], extensions := ["e1", "e2", "e3"],
     importRoots := ["Init", "Std"], setRefutations := false }
 
+/-- The copies Lean's compiler makes for itself, as an honest module has
+them: of a recursive function, of a private one, and the index reader of an
+inductive type. Each is unsafe, and confirmed by the probe. -/
+def compilerCopies (mod : String) : G (List Decl) := do
+  let mut ds := []
+  if ← oneIn 3 then
+    ds := ds ++ [⟨mod ++ ".aux._unsafe_rec", "def", true, false, true⟩]
+  if ← oneIn 4 then
+    ds := ds ++ [⟨"_private." ++ mod ++ ".0.go", "def", false, true, false⟩,
+                 ⟨"_private." ++ mod ++ ".0.go._unsafe_rec", "def", true, true, true⟩]
+  if ← oneIn 3 then
+    ds := ds ++ [⟨mod ++ ".T", "inductive", false, false, false⟩,
+                 ⟨mod ++ ".T.ctorIdx._impl", "def", true, false, true⟩]
+  return ds
+
 def cleanProbe (mod : String) (imports : List String) : G Probe := do
   return { module := mod, found := true, imports := "Init" :: imports, replayOk := true,
-           decls := [⟨mod ++ ".aux", "def", false, false, false⟩, ⟨"_private." ++ mod ++ ".0.h", "theorem", false, true, false⟩],
+           decls := [⟨mod ++ ".aux", "def", false, false, false⟩, ⟨"_private." ++ mod ++ ".0.h", "theorem", false, true, false⟩]
+             ++ (← compilerCopies mod),
            extensions := ← subsetOf cfg.extensions 2, axioms := ← subsetOf cfg.axioms 2,
            self := none, term := none }
 
@@ -121,7 +137,8 @@ def mutate (inp : GateInput) : G GateInput := do
   let onChange (f : Change → Change) : GateInput := { inp with changes := mapLast f inp.changes }
   let onProbe (f : Probe → Probe) : GateInput := { inp with probes := mapLast f inp.probes }
   let onTerm (f : ConstFacts → ConstFacts) : GateInput := onProbe fun p => { p with term := p.term.map f }
-  match ← below 26 with
+  let addDecl (f : Probe → Decl) : GateInput := onProbe fun p => { p with decls := p.decls ++ [f p] }
+  match ← below 40 with
   | 0 => return onChange fun c => { c with status := "M" }
   | 1 => return onChange fun c => { c with status := "D" }
   | 2 => return onChange fun c => { c with mode := "120000" }
@@ -150,6 +167,31 @@ def mutate (inp : GateInput) : G GateInput := do
   | 22 => return onTerm fun t => { t with domains := t.domains ++ [⟨none⟩] }
   | 23 => return onTerm fun t => { t with domains := t.domains ++ [⟨some "Iface.P99.Nope"⟩] }
   | 24 => return onTerm fun t => { t with domains := [⟨some "Iface.P1.A"⟩, ⟨some "Iface.P1.B"⟩], result := ⟨some bottom⟩ }
+  -- Unsafe code dressed as a compiler copy. Each says the probe confirmed
+  -- it; none stands for a safe declaration of the right kind in the module.
+  | 25 => return addDecl fun p => ⟨p.module ++ ".nothing._unsafe_rec", "def", true, false, true⟩
+  | 26 => return addDecl fun p => ⟨"_private." ++ p.module ++ ".0.h._unsafe_rec", "def", true, true, true⟩
+  | 27 => return addDecl fun p => ⟨p.module ++ ".aux.ctorIdx._impl", "def", true, false, true⟩
+  | 28 => return addDecl fun p => ⟨p.module ++ ".aux._unsafe_rec", "theorem", true, false, true⟩
+  | 29 => return addDecl fun _ => ⟨"Other.M.aux._unsafe_rec", "def", true, false, true⟩
+  | 30 => return onProbe fun p => { p with decls := p.decls ++
+      [⟨p.module ++ ".v", "def", true, false, false⟩, ⟨p.module ++ ".v._unsafe_rec", "def", true, false, true⟩] }
+  | 31 => return addDecl fun p => ⟨p.module ++ ".o", "opaque", false, false, false⟩
+  | 32 => return addDecl fun p => ⟨p.module ++ ".q", "quot", false, false, false⟩
+  | 33 => return addDecl fun _ => ⟨"_private.Other.M.0.h", "theorem", false, true, false⟩
+  | 34 => return onProbe fun p => { p with isModule := false }
+  | 35 => return onProbe fun p => { p with found := false }
+  -- Two answers for one module: a bad one before the good one, and after.
+  | 36 =>
+    let bad := fun (p : Probe) => { p with axioms := p.axioms ++ ["sorryAx"] }
+    match inp.probes.getLast? with
+    | some p => return { inp with probes := if ← oneIn 2 then bad p :: inp.probes else inp.probes ++ [bad p] }
+    | none => return inp
+  | 37 =>
+    let bad := fun (p : Probe) => { p with decls := p.decls ++ [⟨"helper", "theorem", false, false, false⟩] }
+    match inp.probes.getLast? with
+    | some p => return { inp with probes := inp.probes ++ [bad p] }
+    | none => return inp
   | _ => return onTerm fun t => { t with domains := t.domains ++ [⟨some bottom⟩] }
 
 /-! ## Runner -/
@@ -217,7 +259,9 @@ def prRound (seed : Nat) (r : Report) : Report := Id.run do
     r := r.check "accept_namespace" seed (Checks.acceptNamespace inp)
     r := r.check "accept_clean" seed (Checks.acceptClean inp)
     r := match gate inp with
-      | .accept x => r.count s!"accept {x.kind.toString}"
+      | .accept x =>
+        (r.count s!"accept {x.kind.toString}").count "accept: a module with a compiler copy"
+          (inp.probes.any fun p => p.decls.any (·.isUnsafe))
       | .refuse x => r.count s!"refuse {x.code.toString}"
       | .needBuild _ => r.count "need_build"
   r := r.check "independence" seed (Checks.independent a b)

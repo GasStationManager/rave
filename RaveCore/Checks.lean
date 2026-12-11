@@ -100,17 +100,33 @@ def acceptNamespace (inp : GateInput) : Bool :=
           p.decls.all fun d => d.isPrivate || inNamespace t.module d.name
   | _ => true
 
-/-- Further properties of an accepted PR that the design states: the kernel
-replayed every new module, and axioms and extensions are within the lists. -/
+/-- `ConfirmedCopy`. Written from the statement, not from the gate's own
+test for a copy. -/
+def confirmedCopy (p : Probe) (d : Decl) : Bool :=
+  d.twinOk && d.kind == "def" && p.decls.any fun g => !g.isUnsafe &&
+    ((d.name == g.name ++ "._unsafe_rec" && g.kind == "def") ||
+     (d.name == g.name ++ ".ctorIdx._impl" && g.kind == "inductive"))
+
+/-- `CleanModule`. -/
+def cleanModule (cfg : Config) (t : Target) (p : Probe) : Bool :=
+  p.found && p.isModule && p.replayOk &&
+  p.axioms.all cfg.axioms.contains &&
+  p.extensions.all cfg.extensions.contains &&
+  p.imports.all (importAllowed cfg t) &&
+  p.decls.all fun d =>
+    d.kind != "axiom" && d.kind != "opaque" && d.kind != "quot" &&
+    (!d.isUnsafe || confirmedCopy p d) &&
+    (!d.isPrivate || ("_private." ++ t.module ++ ".0.").isPrefixOf d.name)
+
+/-- `accept_clean_stmt` and `accept_probed_once_stmt`. -/
 def acceptClean (inp : GateInput) : Bool :=
   match gate inp with
   | .accept _ => inp.changes.all fun ch =>
       match parseTarget ch.path with
       | none => false
-      | some t => inp.probes.any fun p => p.module == t.module && p.found && p.replayOk &&
-          p.axioms.all inp.config.axioms.contains &&
-          p.extensions.all inp.config.extensions.contains &&
-          p.decls.all fun d => d.kind != "axiom" && d.kind != "opaque" && !d.isUnsafe
+      | some t =>
+        let answers := inp.probes.filter (·.module == t.module)
+        answers.length == 1 && answers.all (cleanModule inp.config t)
   | _ => true
 
 def independent (a b : GateInput) : Bool :=

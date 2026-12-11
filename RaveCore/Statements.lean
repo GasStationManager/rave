@@ -113,6 +113,49 @@ def accept_namespace_stmt : Prop :=
       p ∈ inp.probes → p.module = t.module →
       ∀ d, d ∈ p.decls → d.isPrivate = false → inNamespace t.module d.name = true
 
+/-- What the gate takes for a copy Lean's compiler made: the probe confirmed
+it, and it is named after a safe declaration of the same module of the kind
+such a copy is made for. A recursive function's copy is `f._unsafe_rec`; an
+inductive type's index reader is `T.ctorIdx._impl`. -/
+def ConfirmedCopy (p : Probe) (d : Decl) : Prop :=
+  d.twinOk = true ∧ d.kind = "def" ∧
+    ∃ g, g ∈ p.decls ∧ g.isUnsafe = false ∧
+      ((d.name = g.name ++ "._unsafe_rec" ∧ g.kind = "def") ∨
+       (d.name = g.name ++ ".ctorIdx._impl" ∧ g.kind = "inductive"))
+
+/-- The file rules, as what they establish about one compiled module: it
+was found, is a Lean module, and the kernel accepted it; its axioms,
+extension entries and imports are among those allowed; it declares no
+axiom, no opaque constant and no quotient primitive; whatever it declares
+that is unsafe is a confirmed compiler copy; and its private names are its
+own. -/
+def CleanModule (cfg : Config) (t : Target) (p : Probe) : Prop :=
+  p.found = true ∧ p.isModule = true ∧ p.replayOk = true ∧
+  (∀ x, x ∈ p.axioms → x ∈ cfg.axioms) ∧
+  (∀ e, e ∈ p.extensions → e ∈ cfg.extensions) ∧
+  (∀ i, i ∈ p.imports → importAllowed cfg t i = true) ∧
+  ∀ d, d ∈ p.decls →
+    d.kind ≠ "axiom" ∧ d.kind ≠ "opaque" ∧ d.kind ≠ "quot" ∧
+    (d.isUnsafe = true → ConfirmedCopy p d) ∧
+    (d.isPrivate = true → ∃ rest, d.name = "_private." ++ t.module ++ ".0." ++ rest)
+
+/-- Every file of an accepted PR was probed, and every answer the gate was
+given about it is that of a clean module. The second half is about every
+answer, not one of them: the gate takes no input in which the answers about
+a module differ. -/
+def accept_clean_stmt : Prop :=
+  ∀ (inp : GateInput) (a : Accepted), gate inp = .accept a →
+    ∀ ch t, ch ∈ inp.changes → parseTarget ch.path = some t →
+      (∃ p, p ∈ inp.probes ∧ p.module = t.module) ∧
+      ∀ p, p ∈ inp.probes → p.module = t.module → CleanModule inp.config t p
+
+/-- The gate reads one answer per module: an accepted PR came with exactly
+one probe for each of its files. -/
+def accept_probed_once_stmt : Prop :=
+  ∀ (inp : GateInput) (a : Accepted), gate inp = .accept a →
+    ∀ ch t, ch ∈ inp.changes → parseTarget ch.path = some t →
+      (inp.probes.filter (·.module == t.module)).length = 1
+
 /-- Two PRs accepted against the same base: each is accepted, with the same
 result, against the base extended by the other. -/
 def independence_stmt : Prop :=
