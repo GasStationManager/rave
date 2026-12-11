@@ -53,7 +53,7 @@ refused.
 
     lake build                                   # rave-core, rave-probe, rave-export, rave-gen
     python3 -m rave selfcheck                    # the core's checks on generated cases
-    python3 -m unittest discover -s tests        # the toy project, about six minutes
+    python3 -m unittest discover -s tests        # the toy project, about twelve minutes
     cd examples/lean && ./check.sh               # the design's measured claims
 
 The local bot works on a bare repository that holds a project (see
@@ -69,7 +69,7 @@ directory of its own:
 
 `submit --dry-run` is the gate alone: what a contributor runs before
 offering a commit. `link` also generates the root's program, if `rave.toml`
-names one, and leaves it under `DIR/programs/R<k>/`. `program` builds it
+names one, and leaves it under `DIR/programs/R<k>/` once the link is on main. `program` builds it
 again from main alone and compares it with what the link recorded.
 
 A project that requires other packages (Mathlib) needs them prepared once,

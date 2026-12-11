@@ -82,13 +82,16 @@ def lineName (bs : List Binding) (i : Iface) : String :=
   | none => "_"
 
 /-- The text of `Link/R<rev>.lean`: one definition per binding, then `term`.
+Each contribution's term is applied with `@`: its requirements are read off
+its type with no regard to how the binders are written, so they are given the
+same way, and a plan that takes a requirement implicitly links like any other.
 The section is `noncomputable` because the program of a root is not taken from
 this file's compiled code: it is generated from the checked terms. -/
 def render (rev : Nat) (root : Iface) (bs : List Binding) : String :=
   let imports := (addNew [] (bs.map (·.contrib))).map fun id => s!"public import Contrib.P{id}\n"
   let lines := bs.map fun b =>
     let args := b.args.map fun a => " " ++ lineName bs a
-    s!"def {lineName bs b.iface} : {b.iface} := Contrib.P{b.contrib}.term{String.join args}\n"
+    s!"def {lineName bs b.iface} : {b.iface} := @Contrib.P{b.contrib}.term{String.join args}\n"
   "module\n" ++ String.join imports
     ++ s!"\n@[expose] public section\nnamespace Link.R{rev}\nnoncomputable section\n\n"
     ++ String.join lines

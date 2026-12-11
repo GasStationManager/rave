@@ -417,7 +417,15 @@ The link of a root is a file `Link/R<k>.lean` that the bot generates from the
 contributions chosen for each interface (by default, the witnesses of §3):
 one definition per interface in dependency order, each applying a
 contribution's `term` to the definitions before it, and last a `term` of the
-root's type.
+root's type. The term is applied with every argument given explicitly
+(`@Contrib.P<n>.term`): the requirements of a contribution are read off its
+type with no regard to how its binders are written, so a plan that
+takes a requirement as an implicit or instance argument links like any
+other.
+
+`k` is one more than every revision main has ever held, read from main's
+history. A number names one link for good: it is not used again after the
+link it named was removed (§6.2).
 
 The bot checks the link in four steps, and what each step reads matters.
 
@@ -436,9 +444,24 @@ The bot checks the link in four steps, and what each step reads matters.
    and depends only on whitelisted axioms, and every module in reach keeps
    the file rules.
 
-A link that passes step 4 and fails step 3 is refused. Otherwise the link is
-committed with its challenge, and with verification records if the strong
-tier ran and accepted it.
+The judge's outcome is one of four, and the bot keeps them apart:
+
+- **accepted**: the link is committed with its challenge and its
+  verification records;
+- **rejected**: the link is refused, whatever step 4 says;
+- **unavailable**: the judge cannot run on this machine at all (it needs
+  `bwrap`). The link is committed at level `compiled`, with no record;
+- **error**: the judge was started and gave no verdict (stopped at the time
+  limit, or ended in a way that is neither of its answers). Nothing is
+  committed, and the ledger records the failure. A judge that broke is never
+  read as a judge that is absent.
+
+Between steps 2 and 3 the bot reads off the text which contributions it
+covers: those whose `term` the link's `term` depends on, through any number
+of steps. That is every contribution the link names, and also every one
+whose term another is built on by importing it (§4.6). A contribution that
+is imported and not used is not covered. The records of §6.2 are written
+for exactly this set.
 
 If the project names a program for the root, it is generated from the same
 text, in the same tree as step 3 (§6.6):
@@ -451,8 +474,11 @@ text, in the same tree as step 3 (§6.6):
 `run` has type `Root → List String → IO UInt32` and is the maintainers'. The
 program's `main` is `run` applied to the link's `term`. The link's record
 carries digests of the program, of the C it was compiled from and of the
-text it was generated from. `rave program` builds it again from main alone
-and compares; on the toy project all three digests come out the same.
+text it was generated from. The program is put where the bot keeps programs
+only after the link's commit is on main: a link that loses the race for
+main, or is refused, leaves none. `rave program` builds it again from main
+alone and compares; on the toy project all three digests come out the same.
+The rebuilt program is kept apart and never replaces the one the link made.
 
 ## 6. The gate
 
@@ -533,14 +559,25 @@ contributions alone: under `final`, the tree just before a successful run
 and the tree just after hold the same contributions. So each successful run
 of the strong tier is recorded in the repository, as a file the bot commits
 under `verified/`: `verified/R<k>.json` for a link, and `verified/P<n>.json`
-for each contribution the link uses. A record names:
+for each contribution the link covers (§5.5). A record names:
 
-- what it covers: the contribution ids, and for a link the root, the
-  contribution chosen for each interface, and the program's digests if the
-  root has one;
+- what was judged: the root, the revision, the contribution chosen for each
+  interface, and the ids of all contributions covered; in the link's record
+  also the program's digests, if the root has one;
 - the commit it was run at;
 - the gate configuration: tools and their versions, the toolchain, the axiom
   whitelist.
+
+A contribution's record holds all of this itself, and does not depend on
+the link's record being there. It needs to stand alone because an excision
+(below) removes every link and every link's record, and the records of the
+contributions that remain stay: what they say was judged was judged, and
+the judged term never contained what the remaining contributions did not
+import. The revision in a record names one link in main's history and no
+later one, since numbers are not reused. Measured: with two roots verified
+and one contribution excised, the other contributions' records are
+unchanged byte for byte, each names exactly one commit in main's history
+that added its link, and links made afterwards take new numbers.
 
 Contribution files are immutable, so a record stays true of every later tree
 that still contains what it covers. A reader reconstructs the `verified`
@@ -569,14 +606,52 @@ Elaborating a Lean file runs arbitrary code. So:
   the scope rule (§6.1): a PR may only add files in three directories.
 
 The local bot confines a build of contributed code when `bwrap` is
-installed: the build can write to its own tree and nowhere else, and has no
-network. It can still read the machine's files; a deployment needs more than
-this. It also runs each build in its own process group under a time limit,
-kills the group afterwards, and compares the compiled files of main before
-and after, which catches a build that rewrites main's compiled files inside
-its tree. The exporter and the generator (§6.6) are confined the same way,
-to their output directory. Without `bwrap` nothing is confined, and a
-project with dependencies is refused (below).
+installed: the build can write to its own tree and nowhere else, has no
+network, and has its own process table, so nothing it started is running
+once it has ended. It can still read the machine's files; a deployment
+needs more than this. The exporter and the generator (§6.6) are confined
+the same way, to their output directory. Without `bwrap` nothing is
+confined, and a project with dependencies is refused (below).
+
+After a build, its tree is something contributed code wrote. The bot
+treats it so:
+
+- **It writes nothing into the tree.** The digests of a kept build are held
+  in a directory of the bot's own, by commit, not beside the files.
+- **It follows no link in it.** Compiled files are read without following
+  links. A link, or anything else under the build directory that is not a
+  plain file or a directory, is not opened, and its presence refuses the
+  pull request (`build_tampered`), as does any change to a compiled file of
+  main.
+- **It keeps only compiled files.** What is kept of a build for later ones
+  is the plain files under its build directory, copied out: no sources, no
+  configuration, no links. A tree to build in always gets its sources from
+  git, for the exact tree being gated, and from a kept build only those
+  files, after their digests have been checked. So a build on kept files
+  and a build from nothing start from the same sources. Measured: the two
+  produce the same compiled files (all that Lean writes; the build tool's
+  own notes differ, since they name the directory) and the same decision
+  on the next pull request.
+- **It reads it with the probe alone, run directly.** The probe is started
+  as the gate's own executable with the search path given to it, never
+  through the build tool of the tree it reads (which would evaluate that
+  tree's build configuration), and it runs with the whole file system
+  read-only. It must end well and answer exactly once, in order, for each
+  module asked about, on its standard output. Anything else is a failure
+  to observe, recorded as such (`gate_error`), and never an observation.
+- **The exporter's output directory must hold its three files** as plain
+  files and nothing else, since trusted steps write beside them next.
+
+Measured: builds that plant links to a file outside the tree, under every
+name the bot has written to and inside the build directory, leave that
+file untouched; those inside the build directory are refused; a compiled
+file of main replaced by a link to `/dev/zero` is refused without being
+read.
+
+Operations of bots that share a state directory take turns where they
+would collide: appending to the ledger and handing out a pull request
+number, keeping a build, and, for its whole length, a link or a program
+rebuild (they use the one tree that holds no contributed code).
 
 **Dependencies.** A project that requires other packages (Mathlib) has
 their versions pinned in its manifest, which is a protected file. The
@@ -833,7 +908,8 @@ altered record shows. By kind:
 | `claim`, `claim_expired` | interface |
 | `verified` | the terms covered, tool versions |
 | `excised` | the term, the strong-tier finding, or the excised term it imported |
-| `link` | the chosen term per interface, the selection policy |
+| `link` | the chosen term per interface, the selection policy, the contributions covered, the judge's outcome (a judge that gave no verdict is an entry too) |
+| `gate_error` | a pull request the gate could not observe (the probe failed or gave no full answer), and why |
 | `root_revised`, `gate_changed` | old and new, the approving maintainer |
 
 A contributor may attach provenance (model, harness, orchestration). It is
@@ -882,7 +958,7 @@ its plan and link on the standard three axioms and its two runs; one level of
 absence under the namespace rule (`examples/lean/clash/`).
 
 Build-order steps 1 and 2 (§14), on Lean v4.36.0, a toy project with four
-roots (`tests/`, 24 tests, about six minutes; two more are skipped unless
+roots (`tests/`, 38 tests, about twelve minutes; two more are skipped unless
 asked for):
 
 - The core's checks (§13.3) on 3,000 generated projects and 6,000 generated
@@ -946,6 +1022,28 @@ asked for):
   ordinary build of main prints 42; the program prints 1. About 14 minutes.
 - Builds confined to their tree, on the toy project with a stand-in for
   dependencies (`tests/test_deps.py`).
+- What a build leaves behind (`tests/test_isolation.py`, §6.3): links
+  planted to a file outside the tree, under every name the bot has written
+  to after a build and inside the build directory, with that file
+  unchanged; a compiled file of main replaced by a link to `/dev/zero`, a
+  link in place of a new compiled file or directory, and a named pipe,
+  each refused; a kept build that was altered, rebuilt; a build on kept
+  files against a build from nothing; seven stand-ins for the probe that
+  answer twice, for another module, for too few, with a failing exit, on
+  the wrong stream, with other output, or never, each refused as no
+  observation; a tree whose build configuration would leave a mark if the
+  build tool read it, probed without the mark; an exporter that leaves a
+  link beside its output.
+- Records (`tests/test_records.py`, §5.5 and §6.2): a link through a fill
+  that imports another covers both, and an import that is not used covers
+  nothing; two roots verified, one contribution excised, the surviving
+  records unchanged and each naming one link in history, new links
+  numbered past all old ones; a judge that gives no verdict, with nothing
+  committed and a ledger entry; a link that loses the race for main, with
+  no program left; a rebuilt program beside the recorded one, which is
+  unchanged; plans that take their requirement as an implicit, a strict
+  implicit, an instance and three mixed arguments, each linked and judged;
+  48 pull request numbers handed out by eight bots at once, all distinct.
 - An earlier experiment with Lean's separate code generator
   (`experiments/codegen/`), which the generator of §6.6 replaced.
 
@@ -996,6 +1094,15 @@ Each has a proposed default for version 1.
     `@[gcongr]`, `@[norm_num]` and others); a project that allows Mathlib
     has to decide which of them contributions may use
     (`gate.extra_extensions`). Not measured; the Mathlib test uses none.
+
+11. Excision removes every link (§6.2). A link that uses nothing excised is
+    still valid, and so is its record; removing only the links that reach
+    an excised contribution would keep them. Default: remove all, and link
+    again.
+12. Credit for library files. A link covers the contributions whose terms
+    it is made of (§5.5). A contribution whose library file is used by
+    another, and whose own term is not, is not covered. Whether it should
+    be is a question about credit (§9), deferred with the rest.
 
 Decided: contribution files may import each other (§4.6); a contribution's id
 is its PR number, and an interface's is its PR number and name (§4.4); the
@@ -1103,6 +1210,30 @@ duplicate fills (§8.2) gives it up for two fills of one interface.
 
 The proofs use the same axiom whitelist the project imposes on contributions,
 and nothing else.
+
+Not yet stated, and next:
+
+- **Link realizability, end to end.** The statements above are about the
+  core's model: a selection it accepts has a term. The file the bot writes
+  is text, and that this text elaborates to that term is an assumption
+  about the backend: each line is `@Contrib.P<n>.term` applied to earlier
+  lines, in the order of the contribution's requirements, with nothing left
+  for elaboration to fill in. To state: a selection that passes the
+  acyclicity and binding checks is rendered to lines that are closed, in
+  dependency order, and typed by the manifests. The remaining assumption,
+  that Lean elaborates an explicit application of constants as written, is
+  then small and named.
+- **Recursive copies (§6.6).** The generator uses a recursive copy
+  `f._unsafe_rec` in place of `f` after the kernel accepts that `f`
+  satisfies the copy's defining equation. The claim this is meant to
+  support: when the program run with the copy returns a value, it is the
+  value of `f`. The argument is that the copy computes the least fixed
+  point of the same functional `f` is a fixed point of; it has to cover
+  mutual recursion and copies passed as arguments, and it rests on the
+  compiler erasing proofs and types without changing values, which is
+  assumed as the rest of the compiler is. It is not proved, and it is a
+  different claim from termination (§12, item 6), which is not made at
+  all.
 
 ### 13.4 Order of work
 

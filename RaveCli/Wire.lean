@@ -150,7 +150,10 @@ def handle (j : Json) : Except String Json := do
           ("definition_names", toJson [s!"Link.R{rev}.term"]),
           ("permitted_axioms", toJson cfg.axioms)])]
   | "check_link" =>
-    let uses := (← fieldD (α := List Binding) j "bindings" []).map (·.contrib)
+    -- `uses`: the contributions whose terms the judged text reaches, when
+    -- the shell has read that off the text; else those the link names.
+    let named := (← fieldD (α := List Binding) j "bindings" []).map (·.contrib)
+    let uses : List Nat ← fieldD j "uses" named
     match judgeLink (← field j "config") (← field j "root") (← fieldD j "revision" 0)
         (← field j "module") (← field j "probes") (← optField j "strong") uses with
     | .ok v => return Json.mkObj [("ok", true),

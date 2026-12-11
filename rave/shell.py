@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import tomllib
@@ -135,21 +137,34 @@ def modules_in(files: list[str]) -> list[str]:
             if f.endswith(".lean") and f.split("/")[0] in MODULE_DIRS]
 
 
-def run_bounded(cmd: list[str], cwd: Path, timeout: float, env: dict | None = None) -> tuple[int, str]:
-    """Run in its own process group and leave nothing of it running."""
+#: The exit status `run_bounded` gives a command it had to stop.
+TIMED_OUT = 124
+
+
+def run_bounded(cmd: list[str], cwd: Path, timeout: float, env: dict | None = None,
+                split: bool = False):
+    """Run in its own process group and leave nothing of it running. Gives
+    the exit status and the output; with `split`, what was written to the
+    standard output and to the standard error apart."""
     p = subprocess.Popen(cmd, cwd=cwd, env={**tool_env(), **(env or {})}, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, start_new_session=True)
+                         stderr=subprocess.PIPE if split else subprocess.STDOUT,
+                         start_new_session=True)
     try:
-        out, _ = p.communicate(timeout=timeout)
+        out, err = p.communicate(timeout=timeout)
         rc = p.returncode
     except subprocess.TimeoutExpired:
-        out, rc = b"timed out", 124
+        out, err, rc = b"timed out", b"timed out", TIMED_OUT
     finally:
         try:
             os.killpg(p.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         p.wait()
+        for stream in (p.stdout, p.stderr):
+            if stream:
+                stream.close()
+    if split:
+        return rc, out.decode(errors="replace"), err.decode(errors="replace")
     return rc, out.decode(errors="replace")
 
 
@@ -173,57 +188,94 @@ def link_tree(src: Path, dest: Path) -> None:
         shutil.copytree(src, dest, symlinks=True)
 
 
-def probe(dir: Path, modules: list[str], config: dict, timeout: float = 900) -> list[dict]:
-    """What the compiled modules contain, as the trusted probe reads them."""
+def probe(path: str, modules: list[str], config: dict, timeout: float = 900) -> list[dict]:
+    """What the compiled modules found on the search path `path` contain, as
+    the trusted probe reads them. The probe is run as it is, not through the
+    build tool of the tree it reads, and can write nowhere. It must answer
+    for each module asked about, once and in order, and end well: anything
+    else is a failure to observe, never an observation."""
     if not modules:
         return []
     allowed = core({"op": "config", "config": config})["extensions"]
     with tempfile.NamedTemporaryFile("w", suffix=".txt") as f:
         f.write("\n".join(allowed) + "\n")
         f.flush()
-        rc, out = run_bounded(["lake", "env", str(bin_dir() / "rave-probe"),
-                               "--extensions", f.name, *modules], dir, timeout)
-    probes = []
-    for line in out.splitlines():
-        if line.startswith("{"):
-            probes.append(json.loads(line))
-    seen = {p["module"] for p in probes}
-    return probes + [{"module": m, "found": False} for m in modules if m not in seen]
+        cmd = [str(bin_dir() / "rave-probe"), "--extensions", f.name, *modules]
+        rc, out, err = run_bounded(confined(cmd, HERE, []), HERE, timeout,
+                                   env={"LEAN_PATH": path}, split=True)
+    if rc != 0:
+        raise ShellError(f"the probe failed ({rc}):\n{(err or out)[-2000:]}")
+    try:
+        probes = [json.loads(line) for line in out.splitlines()]
+    except json.JSONDecodeError:
+        raise ShellError(f"the probe's answer cannot be read:\n{out[-2000:]}")
+    if [p.get("module") if isinstance(p, dict) else None for p in probes] != modules:
+        raise ShellError("the probe did not answer for exactly the modules it was asked about")
+    return probes
 
 
 def strong_check(dir: Path, config: str, paranoid: bool, timeout: float = 3600,
-                 export: Path | None = None) -> tuple[bool | None, str]:
+                 export: Path | None = None) -> tuple[str, str]:
     """Run Lean's own judge, `lake comparator`, on a challenge and a solution
     in `dir`. With `export`, that file is the solution it judges, so the
-    judge and the program generator read the same text. True: accepted.
-    False: rejected. None: it could not run here (it needs the `bwrap`
-    sandbox)."""
+    judge and the program generator read the same text. The outcome is one
+    of: `accepted`; `rejected`; `unavailable`, when the judge cannot run
+    here at all (it needs the `bwrap` sandbox); `error`, when it was started
+    and did not come to a verdict (it was stopped at the time limit, or
+    ended in a way that is neither of its two answers)."""
     if shutil.which("bwrap") is None:
-        return None, "bwrap is not installed"
+        return "unavailable", "bwrap is not installed"
     cmd = ["lake", "comparator", "--config", config] + (["--paranoid"] if paranoid else [])
     if export is not None:
         cmd += ["--solution-from-export", str(export)]
     rc, out = run_bounded(cmd, dir, timeout)
-    return {0: True, 1: False}.get(rc), out
+    return {0: "accepted", 1: "rejected"}.get(rc, "error"), out
+
+
+def search_path(build: Path, packages: Path | None) -> str:
+    """Where the compiled modules are, given a build directory and the
+    directory of the dependencies."""
+    dirs = [build / "lib" / "lean"]
+    if packages is not None:
+        dirs += sorted(packages.glob("*/.lake/build/lib/lean"))
+    return os.pathsep.join(str(d) for d in dirs)
 
 
 def lean_path(dir: Path) -> str:
     """Where the compiled modules of a built tree and its dependencies are."""
-    dirs = [dir / ".lake" / "build" / "lib" / "lean"]
-    dirs += sorted((dir / ".lake" / "packages").glob("*/.lake/build/lib/lean"))
-    return os.pathsep.join(str(d) for d in dirs)
+    return search_path(dir / ".lake" / "build", dir / ".lake" / "packages")
 
 
 def confined(cmd: list[str], cwd: Path, writable: list[Path]) -> list[str]:
-    """`cmd` with the file system read-only except `writable` and no network,
-    where `bwrap` is installed; `cmd` itself where it is not."""
+    """`cmd` with the file system read-only except `writable`, no network,
+    and its own process table, so that nothing it starts is left running
+    when it ends; where `bwrap` is installed. `cmd` itself where it is not."""
     if shutil.which("bwrap") is None:
         return cmd
     args = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-            "--unshare-net", "--die-with-parent", "--chdir", str(cwd)]
+            "--unshare-net", "--unshare-pid", "--die-with-parent", "--chdir", str(cwd)]
     for w in writable:
         args += ["--bind", str(w), str(w)]
     return args + cmd
+
+
+def uses(export: Path, term: str, timeout: float = 900) -> list[int]:
+    """The contributions whose terms `term` depends on in the export, through
+    any number of steps: read off the text the judge is given, by trusted
+    code that only reads."""
+    cmd = [str(bin_dir() / "rave-gen"), "uses", "--export", str(export), "--root", term]
+    rc, out, err = run_bounded(confined(cmd, HERE, []), HERE, timeout, split=True)
+    lines = [l for l in out.splitlines() if l.startswith("{")]
+    reply = json.loads(lines[-1]) if lines else {}
+    if rc != 0 or not reply.get("ok"):
+        raise ShellError(f"the export could not be read: {reply.get('error', err)[-2000:]}")
+    ids = []
+    for name in reply["uses"]:
+        m = re.fullmatch(r"Contrib\.P([1-9][0-9]*)\.term", name)
+        if m is None:
+            raise ShellError(f"the export holds a term no contribution can have: {name}")
+        ids.append(int(m.group(1)))
+    return sorted(ids)
 
 
 def digest(path: Path) -> str:
@@ -238,7 +290,16 @@ def export_root(dir: Path, module: str, term: str, out: Path, timeout: float = 9
     cmd = [str(bin_dir() / "rave-export"), module, term, str(out / "main.export"),
            str(out / "twins.export"), str(out / "hints.json"), *CONTRIBUTED]
     rc, log = run_bounded(confined(cmd, dir, [out]), dir, timeout, env={"LEAN_PATH": lean_path(dir)})
-    return rc == 0, log
+    if rc != 0:
+        return False, log
+    # Trusted steps write beside these files later. So the directory must
+    # hold the three files and nothing else, each a plain file: no name is
+    # left that could lead a later write somewhere else.
+    left = sorted(os.listdir(out))
+    plain = all(stat.S_ISREG(os.lstat(out / name).st_mode) for name in left)
+    if left != ["hints.json", "main.export", "twins.export"] or not plain:
+        return False, f"the export left something that is not its output: {left}"
+    return True, log
 
 
 def generate(tdir: Path, out: Path, imports: list[str], term: str, root: str, run: str,
@@ -298,17 +359,70 @@ def toolchain() -> str:
     return (HERE / "lean-toolchain").read_text().strip()
 
 
-def compiled(dir: Path) -> dict[str, str]:
-    """A digest of every compiled Lean file under `dir`."""
-    root = dir / ".lake" / "build" / "lib"
+#: What `artifacts` says of something that is not a plain file.
+NOT_A_FILE = "not a plain file"
+
+
+def artifacts(build: Path, copy_to: Path | None = None) -> dict[str, str]:
+    """A digest of every file under the build directory `build`. A build
+    that ran contributed code wrote these, so nothing here follows a link:
+    a link, or anything else that is not a plain file or a directory, is
+    reported as `NOT_A_FILE` and never opened. With `copy_to`, the plain
+    files are also copied there, the bytes that were digested and no others."""
     out = {}
-    for f in sorted(root.rglob("*.olean*")) if root.is_dir() else []:
-        out[str(f.relative_to(root))] = hashlib.sha256(f.read_bytes()).hexdigest()
-    return out
+    if not build.is_dir() or build.is_symlink():
+        return out
+    for at, dirs, files in os.walk(build, followlinks=False):
+        here = Path(at)
+        for d in list(dirs):
+            if (here / d).is_symlink():
+                out[str((here / d).relative_to(build))] = NOT_A_FILE
+                dirs.remove(d)
+        for name in files:
+            f = here / name
+            rel = str(f.relative_to(build))
+            try:
+                fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except OSError:
+                out[rel] = NOT_A_FILE
+                continue
+            with os.fdopen(fd, "rb") as src:
+                info = os.fstat(src.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    out[rel] = NOT_A_FILE
+                    continue
+                h = hashlib.sha256()
+                dest = None
+                if copy_to is not None:
+                    (copy_to / rel).parent.mkdir(parents=True, exist_ok=True)
+                    dest = open(copy_to / rel, "wb")
+                try:
+                    while chunk := src.read(1 << 20):
+                        h.update(chunk)
+                        if dest:
+                            dest.write(chunk)
+                finally:
+                    if dest:
+                        dest.close()
+                        os.utime(copy_to / rel, ns=(info.st_atime_ns, info.st_mtime_ns))
+                out[rel] = h.hexdigest()
+    return dict(sorted(out.items()))
+
+
+def tree_artifacts(dir: Path, copy_to: Path | None = None) -> dict[str, str]:
+    """`artifacts` of the build directory of the tree `dir`: nothing, if the
+    way to it leads through a link."""
+    lake = dir / ".lake"
+    if lake.is_symlink() or (lake / "build").is_symlink():
+        return {}
+    return artifacts(lake / "build", copy_to)
 
 
 def changed(before: dict[str, str], after: dict[str, str]) -> list[str]:
-    return sorted(f for f, h in before.items() if after.get(f) != h)
+    """What a build did that it may not do: files that were there before it
+    and are now different or gone, and anything that is not a plain file."""
+    return sorted({f for f, h in before.items() if after.get(f) != h}
+                  | {f for f, h in after.items() if h == NOT_A_FILE})
 
 
 def check_toolchain(hub: Hub, commit: str) -> None:

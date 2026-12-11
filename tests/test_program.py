@@ -153,8 +153,9 @@ class Built:
 
     def judge(self) -> bool | None:
         """The strong tier's verdict on the export, in the trusted tree."""
-        return shell.strong_check(self.trusted, "Link/R1.comparator.json", True,
-                                  export=self.out / "main.export")[0]
+        outcome = shell.strong_check(self.trusted, "Link/R1.comparator.json", True,
+                                     export=self.out / "main.export")[0]
+        return {"accepted": True, "rejected": False}.get(outcome)
 
     def eval(self, expr: str, module: str) -> str:
         (self.dir / "Ask.lean").write_text(f"import {module}\n#eval {expr}\n")

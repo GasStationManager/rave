@@ -7,18 +7,19 @@ offers under it; a hosting service supplies both in a real deployment.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
+import re
 import shutil
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import shell
 from .shell import Hub, ShellError, core
-
-MANIFEST = ".rave-compiled.json"
-
 
 class Bot:
     def __init__(self, hub: Path | str, state: Path | str, main: str = "refs/heads/main",
@@ -36,11 +37,32 @@ class Bot:
         self.main = main
         self.build_timeout = build_timeout
         self.cache = self.state / "cache"
+        self.manifests = self.state / "manifests"
         self.work = self.state / "work"
         self.ledger_path = self.state / "ledger.jsonl"
         self.state.mkdir(parents=True, exist_ok=True)
+        self._guard, self._held = threading.RLock(), {}
         #: Called with the PR number after the gate and before the merge.
         self.before_merge = lambda pr: None
+
+    @contextlib.contextmanager
+    def _lock(self, name: str):
+        """Hold the lock `name` of this state directory. Two bots on one
+        state, or two threads with one bot, take turns. `state` guards the
+        ledger and what is kept of builds, for the moment of a write; `link`
+        guards the trusted tree, for the length of a link."""
+        with self._guard:
+            depth, f = self._held.get(name, (0, None))
+            if depth == 0:
+                f = open(self.state / f"{name}.lock", "w")
+                fcntl.flock(f, fcntl.LOCK_EX)
+            self._held[name] = (depth + 1, f)
+            try:
+                yield
+            finally:
+                self._held[name] = (depth, f)
+                if depth == 0:
+                    f.close()
 
     # ---- ledger ---------------------------------------------------------
 
@@ -51,20 +73,22 @@ class Bot:
 
     def record(self, event: str, **fields) -> dict:
         """Append one entry. Each carries the digest of the line before it."""
-        lines = self.ledger_path.read_bytes().splitlines() if self.ledger_path.exists() else []
-        entry = {"seq": len(lines),
-                 "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                 "event": event,
-                 "prev": hashlib.sha256(lines[-1]).hexdigest() if lines else "",
-                 **fields}
-        with open(self.ledger_path, "ab") as f:
-            f.write(json.dumps(entry, sort_keys=True).encode() + b"\n")
-        return entry
+        with self._lock("state"):
+            lines = self.ledger_path.read_bytes().splitlines() if self.ledger_path.exists() else []
+            entry = {"seq": len(lines),
+                     "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                     "event": event,
+                     "prev": hashlib.sha256(lines[-1]).hexdigest() if lines else "",
+                     **fields}
+            with open(self.ledger_path, "ab") as f:
+                f.write(json.dumps(entry, sort_keys=True).encode() + b"\n")
+            return entry
 
     def open_pr(self, author: str) -> int:
-        number = 1 + sum(1 for e in self.ledger() if e["event"] == "opened")
-        self.record("opened", pr=number, author=author)
-        return number
+        with self._lock("state"):
+            number = 1 + sum(1 for e in self.ledger() if e["event"] == "opened")
+            self.record("opened", pr=number, author=author)
+            return number
 
     def author_of(self, pr: int) -> str | None:
         for e in self.ledger():
@@ -73,6 +97,11 @@ class Bot:
         return None
 
     # ---- builds ---------------------------------------------------------
+    #
+    # What is kept of a build is its build directory and nothing else: no
+    # sources, no configuration, no links. A tree to build in always gets
+    # its sources from git. The digests the kept files must have are held
+    # apart from them, where no build has ever been able to write.
 
     def _give_deps(self, dir: Path) -> None:
         """Let a tree that will hold contributed code see the dependencies.
@@ -82,43 +111,55 @@ class Bot:
             link.parent.mkdir(parents=True, exist_ok=True)
             link.symlink_to(self.deps)
 
-    def _intact(self, dir: Path) -> bool:
-        m = dir / MANIFEST
-        return m.exists() and json.loads(m.read_text()) == shell.compiled(dir)
+    def _intact(self, commit: str) -> bool:
+        m = self.manifests / f"{commit}.json"
+        return (m.is_file() and (self.cache / commit).is_dir()
+                and json.loads(m.read_text()) == shell.artifacts(self.cache / commit))
 
     def _keep(self, dir: Path, commit: str) -> Path:
-        (dir / MANIFEST).write_text(json.dumps(shell.compiled(dir)))
+        """Keep the build directory of the tree `dir` as the build of
+        `commit`: its plain files, copied."""
         dest = self.cache / commit
-        self.cache.mkdir(parents=True, exist_ok=True)
-        if dest.exists():
-            shell.remove(dir)
-        else:
-            dir.rename(dest)
-        return dest
-
-    def workspace(self, commit: str) -> Path:
-        """A directory holding `commit`'s tree, built. Sources always come
-        from git; compiled files are reused from an ancestor's build when the
-        tree only grew since, and only if they are as the bot left them."""
-        dest = self.cache / commit
-        if dest.exists():
-            if self._intact(dest):
+        with self._lock("state"):
+            if self._intact(commit):
                 return dest
             shell.remove(dest)
+            tmp = shell.fresh_dir(self.work)
+            found = {f: h for f, h in shell.tree_artifacts(dir, copy_to=tmp).items()
+                     if h != shell.NOT_A_FILE}
+            for d in (self.cache, self.manifests):
+                d.mkdir(parents=True, exist_ok=True)
+            listing = self.manifests / f"{commit}.json"
+            listing.with_suffix(".tmp").write_text(json.dumps(found))
+            listing.with_suffix(".tmp").replace(listing)
+            tmp.rename(dest)
+        return dest
+
+    def built(self, commit: str) -> Path:
+        """The build directory of `commit`'s tree. Compiled files are reused
+        from an ancestor's build when the tree only grew since, and only if
+        they are as the bot left them."""
+        dest = self.cache / commit
+        if self._intact(commit):
+            return dest
         files = self.hub.files(commit)
         tmp = shell.fresh_dir(self.work)
-        self.hub.export(commit, tmp)
-        for anc in self.hub.out("rev-list", "--first-parent", "-n", "50", commit).split()[1:]:
-            old = self.cache / anc
-            if old.exists() and self._intact(old) and set(self.hub.files(anc)) <= set(files):
-                shutil.copytree(old / ".lake", tmp / ".lake", symlinks=True)
-                break
-        self._give_deps(tmp)
-        ok, log = shell.build(tmp, shell.modules_in(files), self.build_timeout, confine=True)
-        if not ok:
+        try:
+            self.hub.export(commit, tmp)
+            for anc in self.hub.out("rev-list", "--first-parent", "-n", "50", commit).split()[1:]:
+                if self._intact(anc) and set(self.hub.files(anc)) <= set(files):
+                    shell.artifacts(self.cache / anc, copy_to=tmp / ".lake" / "build")
+                    break
+            self._give_deps(tmp)
+            ok, log = shell.build(tmp, shell.modules_in(files), self.build_timeout, confine=True)
+            if not ok:
+                raise ShellError(f"main does not build at {commit}:\n{log[-2000:]}")
+            return self._keep(tmp, commit)
+        finally:
             shell.remove(tmp)
-            raise ShellError(f"main does not build at {commit}:\n{log[-2000:]}")
-        return self._keep(tmp, commit)
+
+    def _search_path(self, commit: str) -> str:
+        return shell.search_path(self.built(commit), self.deps)
 
     # ---- the gate -------------------------------------------------------
 
@@ -145,41 +186,46 @@ class Bot:
             request, tree = self.observe(pr, main, head)
             reply = core(request)
             cand, build = None, None
-            if reply["decision"] == "need_build":
-                cand = shell.fresh_dir(self.work)
-                shutil.copytree(self.workspace(main), cand, dirs_exist_ok=True, symlinks=True)
-                before = shell.compiled(cand)
-                for ch in request["changes"]:
-                    target = (cand / ch["path"]).resolve()
-                    if cand.resolve() not in target.parents:
-                        raise ShellError(f"path leaves the workspace: {ch['path']}")
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(self.hub.git("cat-file", "blob", ch["blob"]).stdout)
-                t0 = time.monotonic()
-                ok, log = shell.build(cand, reply["modules"], self.build_timeout, confine=True)
-                probes = shell.probe(cand, reply["modules"], request["config"], self.build_timeout) if ok else []
-                build = {"ok": ok, "seconds": round(time.monotonic() - t0, 2),
-                         "log_tail": "" if ok else log[-2000:]}
-                request.update(build_ok=ok, probes=probes,
-                               tampered=shell.changed(before, shell.compiled(cand)))
-                reply = core(request)
-            self.record("gate", pr=pr, author=self.author_of(pr), head=head, base=main,
-                        changes=request["changes"], decision=reply, build=build, dry_run=dry_run)
-            result = {"pr": pr, "head": head, "base": main, **reply, "build": build}
-            if reply["decision"] != "accept" or dry_run:
+            try:
+                if reply["decision"] == "need_build":
+                    # The sources are the merged tree as git has it; of the
+                    # build of main only the compiled files are taken over.
+                    cand = shell.fresh_dir(self.work)
+                    self.hub.export(tree, cand)
+                    before = shell.artifacts(self.built(main), copy_to=cand / ".lake" / "build")
+                    self._give_deps(cand)
+                    t0 = time.monotonic()
+                    ok, log = shell.build(cand, reply["modules"], self.build_timeout, confine=True)
+                    tampered = shell.changed(before, shell.tree_artifacts(cand))
+                    probes = []
+                    if ok and not tampered:
+                        try:
+                            probes = shell.probe(shell.lean_path(cand), reply["modules"],
+                                                 request["config"], self.build_timeout)
+                        except ShellError as e:
+                            self.record("gate_error", pr=pr, head=head, base=main, detail=str(e)[-2000:])
+                            raise
+                    build = {"ok": ok, "seconds": round(time.monotonic() - t0, 2),
+                             "log_tail": "" if ok else log[-2000:]}
+                    request.update(build_ok=ok, probes=probes, tampered=tampered)
+                    reply = core(request)
+                self.record("gate", pr=pr, author=self.author_of(pr), head=head, base=main,
+                            changes=request["changes"], decision=reply, build=build, dry_run=dry_run)
+                result = {"pr": pr, "head": head, "base": main, **reply, "build": build}
+                if reply["decision"] != "accept" or dry_run:
+                    return result
+                commit = self.hub.commit_tree(tree, [main, head], f"Merge P{pr}")
+                self.before_merge(pr)
+                if not self.hub.cas(self.main, commit, main):
+                    # Main moved since the check. Nothing was merged; check again.
+                    self.record("raced", pr=pr, base=main)
+                    continue
+                self._keep(cand, commit)
+                self.record("merged", pr=pr, commit=commit, base=main, head=head)
+                return {**result, "commit": commit}
+            finally:
                 if cand:
                     shell.remove(cand)
-                return result
-            commit = self.hub.commit_tree(tree, [main, head], f"Merge P{pr}")
-            self.before_merge(pr)
-            if not self.hub.cas(self.main, commit, main):
-                # Main moved since the check. Nothing was merged; check again.
-                self.record("raced", pr=pr, base=main)
-                shell.remove(cand)
-                continue
-            self._keep(cand, commit)
-            self.record("merged", pr=pr, commit=commit, base=main, head=head)
-            return {**result, "commit": commit}
 
     # ---- reading main back ---------------------------------------------
 
@@ -189,7 +235,7 @@ class Bot:
         cfg = self.hub.config(main)
         files = self.hub.files(main)
         mods = [m for m in shell.modules_in(files) if m.startswith("Contrib.")]
-        probes = shell.probe(self.workspace(main), mods, cfg.get("gate", {}), self.build_timeout)
+        probes = shell.probe(self._search_path(main), mods, cfg.get("gate", {}), self.build_timeout)
         reply = core({"op": "manifests", "roots": cfg.get("roots", []), "base_files": files,
                       "config": cfg.get("gate", {}), "probes": probes})
         return {"main": main, "roots": cfg.get("roots", []), "files": files,
@@ -204,16 +250,30 @@ class Bot:
 
     # ---- link -----------------------------------------------------------
 
+    def _next_revision(self, main: str) -> int:
+        """One more than every revision main has ever held. A number names
+        one link for good: it is not used again after an excision removed
+        the link it named, so a record that names a revision names that
+        link and no later one."""
+        added = self.hub.out("log", "--format=", "--name-only", "--diff-filter=A", main, "--", "Link")
+        used = [int(m.group(1)) for name in added.split()
+                if (m := re.fullmatch(r"Link/R(\d+)\.lean", name))]
+        return 1 + max(used, default=0)
+
     def link(self, root: str, level: str = "compiled", selection: list | None = None) -> dict:
         """Assemble `root`, check the result on a build made from nothing,
         write the root term out as text, have the strong tier judge that
         text, and commit the link with its challenge and, if the strong tier
         accepted it, its records. If the project names a program for the
         root, build it from the same text."""
+        with self._lock("link"):
+            return self._link(root, level, selection)
+
+    def _link(self, root: str, level: str, selection: list | None) -> dict:
         c = self.contributions()
         main, files = c["main"], c["files"]
         entry = next((p for p in self.hub.config(main).get("program", []) if p["root"] == root), None)
-        revision = 1 + sum(1 for f in files if f.startswith("Link/R") and f.endswith(".lean"))
+        revision = self._next_revision(main)
         request = {"op": "link", "contributions": c["contributions"], "root": root,
                    "level": level, "revision": revision, "base_files": files,
                    "config": c["config"]}
@@ -227,8 +287,8 @@ class Bot:
                  plan["challenge_path"]: plan["challenge_text"],
                  plan["comparator_path"]: json.dumps(plan["comparator"], indent=2) + "\n"}
         paranoid = bool(c["config"].get("paranoid", True))
-        strong = {"ran": False, "accepted": None, "paranoid": paranoid, "log_tail": ""}
-        program = None
+        strong = {"ran": False, "accepted": None, "outcome": None, "paranoid": paranoid, "log_tail": ""}
+        program, covered = None, []
         dir, out = (shell.fresh_dir(self.work) for _ in range(2))
         term = f"{plan['module']}.term"
         try:
@@ -240,7 +300,7 @@ class Bot:
             ok, log = shell.build(dir, [plan["module"]], self.build_timeout, confine=True)
             probes, todo = [], [plan["module"]] if ok else []
             while todo:
-                new = shell.probe(dir, todo, c["config"], self.build_timeout)
+                new = shell.probe(shell.lean_path(dir), todo, c["config"], self.build_timeout)
                 probes += new
                 seen = {p["module"] for p in probes}
                 todo = sorted({i for p in new for i in p.get("imports", [])
@@ -252,44 +312,67 @@ class Bot:
                 # From here on nothing is read from the build: the judge and
                 # the generator work in a tree that holds the specification
                 # alone, and the contributed terms reach them as text.
+                covered = shell.uses(out / "main.export", term, self.build_timeout)
+                named = sorted({b["contrib"] for b in plan["bindings"]})
+                if not set(named) <= set(covered):
+                    raise ShellError(f"the export of the link does not hold the terms it names: "
+                                     f"{sorted(set(named) - set(covered))}")
                 tdir = self._trusted(main, files)
                 for path in (plan["challenge_path"], plan["comparator_path"]):
                     (tdir / path).parent.mkdir(parents=True, exist_ok=True)
                     (tdir / path).write_text(added[path])
-                accepted, slog = shell.strong_check(tdir, plan["comparator_path"], paranoid,
-                                                    export=out / "main.export")
-                strong.update(ran=accepted is not None, accepted=accepted, log_tail=slog[-1500:])
-                check = core({"op": "check_link", "config": c["config"], "root": root,
-                              "revision": revision, "module": plan["module"], "probes": probes,
-                              "bindings": plan["bindings"], "strong": accepted})
+                outcome, slog = shell.strong_check(tdir, plan["comparator_path"], paranoid,
+                                                   export=out / "main.export")
+                strong.update(ran=outcome != "unavailable", outcome=outcome,
+                              accepted={"accepted": True, "rejected": False}.get(outcome),
+                              log_tail=slog[-1500:])
+                if outcome == "error":
+                    # Started, and no verdict. That is not the same as a
+                    # judge that cannot run here: nothing is published.
+                    check = {"ok": False, "code": "strong_error",
+                             "detail": "the strong check was started and gave no verdict"}
+                else:
+                    check = core({"op": "check_link", "config": c["config"], "root": root,
+                                  "revision": revision, "module": plan["module"], "probes": probes,
+                                  "bindings": plan["bindings"], "uses": covered,
+                                  "strong": strong["accepted"]})
             else:
                 check = {"ok": False, "code": "build_failed", "detail": log[-2000:]}
             if check["ok"] and entry:
                 imports = sorted({i for p in probes for i in p.get("imports", [])
                                   if i.split(".")[0] not in shell.CONTRIBUTED} | {entry["module"]})
                 program = self._program(out, tdir, imports, term, root, entry["run"], revision)
+            result = {"root": root, "base": main, "revision": revision, "path": plan["path"],
+                      "bindings": plan["bindings"], "covers": covered, "strong": strong,
+                      "program": program, **check}
+            if check["ok"]:
+                # What was judged, in full, in the record of the link and in
+                # the record of each contribution it covers: a contribution's
+                # record still says what it says when the link is gone.
+                evidence = {"root": root, "revision": revision, "bindings": plan["bindings"],
+                            "covers": covered, "commit": main, "toolchain": shell.toolchain(),
+                            "checker": "lake comparator" + (" --paranoid" if paranoid else ""),
+                            "config": plan["comparator_path"]}
+                record = dict(evidence)
+                if program and program["ok"]:
+                    record["program"] = {k: program[k] for k in
+                                         ("sha256", "c_sha256", "export_sha256", "run", "imports", "generator")}
+                for path in check["records"]:
+                    added[path] = json.dumps(
+                        record if path == f"verified/R{revision}.json"
+                        else {"covered_by": f"R{revision}", **evidence},
+                        indent=2, sort_keys=True) + "\n"
+                tree = self.hub.edit_tree(main, {p: t.encode() for p, t in added.items()}, [])
+                commit = self.hub.commit_tree(tree, [main], f"Link R{revision}: {root}")
+                if not self.hub.cas(self.main, commit, main):
+                    raise ShellError("main moved while linking; link again")
+                result["commit"] = commit
+                if program and program["ok"]:
+                    # Only a link that is on main has a program to show.
+                    program["path"] = str(self._publish(out, self.state / "programs" / f"R{revision}"))
         finally:
             for d in (dir, out):
                 shell.remove(d)
-        result = {"root": root, "base": main, "revision": revision, "path": plan["path"],
-                  "bindings": plan["bindings"], "strong": strong, "program": program, **check}
-        if check["ok"]:
-            record = {"root": root, "revision": revision, "bindings": plan["bindings"],
-                      "commit": main, "toolchain": shell.toolchain(),
-                      "checker": "lake comparator" + (" --paranoid" if paranoid else ""),
-                      "config": plan["comparator_path"]}
-            if program and program["ok"]:
-                record["program"] = {k: program[k] for k in
-                                     ("sha256", "c_sha256", "export_sha256", "run", "imports", "generator")}
-            for path in check["records"]:
-                added[path] = json.dumps(
-                    record if path == f"verified/R{revision}.json" else {"covered_by": f"R{revision}"},
-                    indent=2, sort_keys=True) + "\n"
-            tree = self.hub.edit_tree(main, {p: t.encode() for p, t in added.items()}, [])
-            commit = self.hub.commit_tree(tree, [main], f"Link R{revision}: {root}")
-            if not self.hub.cas(self.main, commit, main):
-                raise ShellError("main moved while linking; link again")
-            result["commit"] = commit
         self.record("link", **result)
         return {**result, "text": plan["text"]}
 
@@ -331,17 +414,29 @@ class Bot:
         program = shell.generate(tdir, out, imports, term, root, run,
                                  f"RaveProgram.R{revision}", self.build_timeout)
         if program["ok"]:
-            keep = self.state / "programs" / f"R{revision}"
-            shell.remove(keep)
-            keep.mkdir(parents=True)
-            for name in ("program", "program.c", "report.json", "hints.json"):
-                shutil.move(out / name, keep / name)
-            program.update(imports=imports, path=str(keep / "program"))
+            program["imports"] = imports
         return program
+
+    def _publish(self, out: Path, keep: Path) -> Path:
+        """Move a generated program and what it was made from to `keep`, all
+        of it or none. Gives the path of the executable."""
+        tmp = shell.fresh_dir(self.work)
+        for name in ("program", "program.c", "report.json", "hints.json"):
+            shutil.move(out / name, tmp / name)
+        with self._lock("state"):
+            shell.remove(keep)
+            keep.parent.mkdir(parents=True, exist_ok=True)
+            tmp.rename(keep)
+        return keep / "program"
 
     def program(self, revision: int) -> dict:
         """Build the program of link `revision` again, from `main` alone, and
-        compare it with what the link recorded."""
+        compare it with what the link recorded. The program the link made is
+        left as it is: this one is kept apart, under `rebuilt/`."""
+        with self._lock("link"):
+            return self._rebuild(revision)
+
+    def _rebuild(self, revision: int) -> dict:
         main = self.hub.rev(self.main)
         files = self.hub.files(main)
         path = f"verified/R{revision}.json"
@@ -366,12 +461,13 @@ class Bot:
                 return {"ok": False, "reason": "the link could not be exported", "detail": log[-2000:]}
             program = self._program(out, self._trusted(main, files), recorded["imports"],
                                     f"{module}.term", record["root"], recorded["run"], revision)
+            if program["ok"]:
+                program["same"] = {k: program[k] == recorded.get(k)
+                                   for k in ("export_sha256", "c_sha256", "sha256")}
+                program["path"] = str(self._publish(out, self.state / "rebuilt" / f"R{revision}"))
         finally:
             for d in (dir, out):
                 shell.remove(d)
-        if program["ok"]:
-            program["same"] = {k: program[k] == recorded.get(k)
-                               for k in ("export_sha256", "c_sha256", "sha256")}
         return program
 
     # ---- excision -------------------------------------------------------

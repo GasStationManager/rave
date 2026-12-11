@@ -99,10 +99,10 @@ def main(work: Path) -> int:
         t = time.time()
         verdict, log = shell.strong_check(trusted, f"Link/{rev}.comparator.json", True,
                                           export=out / "main.export")
-        if verdict is None:
+        if verdict == "unavailable":
             print("  judge: not run (needs bwrap)")
         else:
-            check(f"judge accepts ({time.time() - t:.0f} s)", verdict)
+            check(f"judge accepts ({time.time() - t:.0f} s)", verdict == "accepted")
         t = time.time()
         p = shell.generate(trusted, out, imports, f"Link.{rev}.term", root, f"{entry}.run",
                            f"RaveProgram.{rev}", 7200)

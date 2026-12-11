@@ -12,10 +12,10 @@ CHALLENGE = ("module\npublic import Spec.Pos\n\npublic section\nnamespace Link.R
              "def term : Spec.Pos := sorry\n\nend Link.R1\n")
 
 SOLUTIONS = {
-    "sound": (True, "def term : Spec.Pos := ⟨1, by decide⟩"),
-    "sorry": (False, "theorem cheat : False := sorry\ndef term : Spec.Pos := ⟨0, cheat.elim⟩"),
-    "axiom": (False, "axiom cheat : False\ndef term : Spec.Pos := ⟨0, cheat.elim⟩"),
-    "another type": (False, "def term : Nat := 1"),
+    "sound": ("accepted", "def term : Spec.Pos := ⟨1, by decide⟩"),
+    "sorry": ("rejected", "theorem cheat : False := sorry\ndef term : Spec.Pos := ⟨0, cheat.elim⟩"),
+    "axiom": ("rejected", "axiom cheat : False\ndef term : Spec.Pos := ⟨0, cheat.elim⟩"),
+    "another type": ("rejected", "def term : Nat := 1"),
 }
 
 TERM = {"kind": "def", "level_params": 0, "is_sort": False, "domains": [],
@@ -41,8 +41,8 @@ class Strong(unittest.TestCase):
                     f"namespace Link.R1\n{body}\nend Link.R1\n")
                 import json
                 (dir / "Link/R1.comparator.json").write_text(json.dumps(config))
-                accepted, out = shell.strong_check(dir, "Link/R1.comparator.json", paranoid=False)
-                self.assertEqual(accepted, expected, out)
+                outcome, out = shell.strong_check(dir, "Link/R1.comparator.json", paranoid=False)
+                self.assertEqual(outcome, expected, out)
 
     def test_what_the_core_makes_of_its_answer(self):
         base = {"op": "check_link", "config": {}, "root": "Spec.Pos", "revision": 1,

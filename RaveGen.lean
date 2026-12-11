@@ -502,8 +502,37 @@ def parseArgs : List String → Config → Except String Config
 
 end RaveGen
 
+/-- `rave-gen uses --export F --root C`: the contributions' terms
+(`Contrib.P<n>.term`) that `C` depends on in the export, through any number
+of steps. This is read off the text the judge was given, so it says which
+contributions that verdict covers. -/
+def RaveGen.uses (exportFile : String) (root : Name) : IO (Array Name) := do
+  let consts := (← readExport exportFile).constMap
+  let mut seen : NameSet := {}
+  let mut out : Array Name := #[]
+  let mut todo := [root]
+  while true do
+    match todo with
+    | [] => break
+    | n :: rest =>
+      todo := rest
+      if seen.contains n then continue
+      seen := seen.insert n
+      let some ci := consts[n]? | continue
+      if let .str (.str (.str .anonymous "Contrib") _) "term" := n then out := out.push n
+      for m in ci.getUsedConstantsAsSet do
+        if !seen.contains m then todo := m :: todo
+  return out
+
 open RaveGen in
 def main (args : List String) : IO UInt32 := do
+  if let ["uses", "--export", file, "--root", root] := args then
+    try
+      IO.println (Json.mkObj [("ok", true), ("uses", toJson (← uses file root.toName))]).compress
+      return 0
+    catch e =>
+      IO.println (Json.mkObj [("ok", false), ("error", toString e)]).compress
+      return 1
   let cfg ← match parseArgs args {} with
     | .ok c => pure c
     | .error e => IO.eprintln s!"rave-gen: {e}"; return 2

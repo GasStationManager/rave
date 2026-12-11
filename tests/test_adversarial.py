@@ -207,7 +207,7 @@ class Refused(ProjectCase):
         self.assertIn("Spec/Max.olean", seen["build that rewrites a compiled spec"][1])
         self.assertEqual(seen["sorry"][1], "sorryAx")
         # The bot's own build of main is as it was.
-        self.assertTrue(self.bot._intact(self.bot.cache / self.main()))
+        self.assertTrue(self.bot._intact(self.main()))
 
     def test_resubmitting_a_merged_pull_request(self):
         head = self.hub.out("rev-parse", f"{self.main()}^2")
