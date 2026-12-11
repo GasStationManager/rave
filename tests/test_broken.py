@@ -19,11 +19,17 @@ from rave.__main__ import main
 BWRAP = shutil.which("bwrap") is not None
 
 
-def here_only(n: int, marker: Path, otherwise: str = 'throw (IO.userError "not on this machine")') -> str:
+#: Stands for what differs between machines and a build can still see: an
+#: entry of the search path, which the tests add and take away.
+MARK = "/only/on/this/machine"
+
+
+def here_only(n: int, marker: str = MARK, otherwise: str = 'throw (IO.userError "not on this machine")') -> str:
     """A contribution with a good term whose build goes through only where
-    the file `marker` exists."""
+    the search path names `marker`."""
     return pos(n) + ('\n#eval show IO Unit from do\n'
-                     f'  unless (← System.FilePath.pathExists "{marker}") do\n    {otherwise}\n')
+                     f'  unless (((← IO.getEnv "PATH").getD "").splitOn ":").contains "{marker}" do\n'
+                     f'    {otherwise}\n')
 
 
 def needs(n: int, other: int) -> str:
@@ -38,15 +44,13 @@ class Broken(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         self.hub, self.bot = make_project(self.tmp)
-        # A directory the build can see, standing for what differs between machines.
-        self.machine = self.tmp / "machine"
-        self.machine.mkdir()
-        self.marker = self.machine / "marker"
-        self.marker.write_text("")
-        dirs = shell.toolchain_dirs()
-        patch = mock.patch.object(shell, "toolchain_dirs", lambda: dirs + [self.machine])
-        patch.start()
-        self.addCleanup(patch.stop)
+        self.plain = shell.FIXED_PATH
+        self.addCleanup(self.here, False)
+        self.here(True)
+
+    def here(self, yes: bool) -> None:
+        """Be the machine the contribution builds on, or another."""
+        shell.FIXED_PATH = self.plain + (":" + MARK if yes else "")
 
     def main(self) -> str:
         return self.hub.rev("refs/heads/main")
@@ -62,7 +66,7 @@ class Broken(unittest.TestCase):
 
     def move_machine(self):
         """What the build saw is gone, and so is everything compiled here."""
-        self.marker.unlink()
+        self.here(False)
         shutil.rmtree(self.bot.cache)
 
     def events(self, kind: str) -> list[dict]:
@@ -70,7 +74,7 @@ class Broken(unittest.TestCase):
 
     def test_project_goes_on_and_the_contribution_can_be_removed(self):
         good = self.merge("alice", lambda n: {f"Contrib/P{n}.lean": pos(n)})
-        bad = self.merge("mallory", lambda n: {f"Contrib/P{n}.lean": here_only(n, self.marker)})
+        bad = self.merge("mallory", lambda n: {f"Contrib/P{n}.lean": here_only(n)})
         dep = self.merge("bob", lambda n: {f"Contrib/P{n}.lean": needs(n, bad)})
         self.move_machine()
 
@@ -121,7 +125,7 @@ class Broken(unittest.TestCase):
             self.assertEqual(self.bot.recover(grace=0), [])
 
     def test_one_broken_pull_request_is_removed_by_number(self):
-        bad = self.merge("mallory", lambda n: {f"Contrib/P{n}.lean": here_only(n, self.marker)})
+        bad = self.merge("mallory", lambda n: {f"Contrib/P{n}.lean": here_only(n)})
         dep = self.merge("bob", lambda n: {f"Contrib/P{n}.lean": needs(n, bad)})
         self.move_machine()
         cut = self.bot.excise(bad, "does not build")
@@ -134,7 +138,7 @@ class Broken(unittest.TestCase):
     def test_the_people_concerned_are_told(self):
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent / ".github"))
         import report
-        bad = self.merge("mallory", lambda n: {f"Contrib/P{n}.lean": here_only(n, self.marker)})
+        bad = self.merge("mallory", lambda n: {f"Contrib/P{n}.lean": here_only(n)})
         dep = self.merge("bob", lambda n: {f"Contrib/P{n}.lean": needs(n, bad)})
         self.move_machine()
         hub, state, written = str(self.hub.path), str(self.bot.state), str(self.tmp / "written.json")
@@ -156,10 +160,10 @@ class Broken(unittest.TestCase):
         self.assertIn("open a new pull request", told[bad])
 
     def test_what_did_not_build_is_tried_again_only_when_asked(self):
-        bad = self.merge("mallory", lambda n: {f"Contrib/P{n}.lean": here_only(n, self.marker)})
+        bad = self.merge("mallory", lambda n: {f"Contrib/P{n}.lean": here_only(n)})
         self.move_machine()
         self.assertEqual(self.bot.status()["broken"]["removed"], [bad])
-        self.marker.write_text("")
+        self.here(True)
         self.assertEqual(self.bot.status()["broken"]["removed"], [bad])
         s = self.bot.status(again=True)
         self.assertEqual(s["broken"]["removed"], [])
@@ -169,9 +173,9 @@ class Broken(unittest.TestCase):
     def test_a_build_that_never_ends(self):
         self.bot.build_timeout = 60
         bad = self.merge("mallory", lambda n: {
-            f"Contrib/P{n}.lean": here_only(n, self.marker, "repeat (IO.sleep 1000)")})
+            f"Contrib/P{n}.lean": here_only(n, otherwise="repeat (IO.sleep 1000)")})
         good = self.merge("alice", lambda n: {f"Contrib/P{n}.lean": pos(n)})
-        self.marker.unlink()
+        self.here(False)
         for commit in self.hub.out("rev-list", "-n", "2", self.main()).split():
             shutil.rmtree(self.bot.cache / commit)
         self.bot.build_timeout = 15

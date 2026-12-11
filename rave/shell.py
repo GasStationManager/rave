@@ -188,9 +188,11 @@ def build_status(dir: Path, modules: list[str], timeout: float = 900, confine: b
     if not modules:
         return 0, ""
     cmd = ["lake", "build", *[f"+{m}" for m in modules]]
-    if confine:
+    if not confine:
+        return run_bounded(cmd, dir, timeout)
+    if deps is OWN or shutil.which("bwrap") is None:
         return run_confined(cmd, dir, timeout, writable=[dir], readable=tree_reads(dir, deps))
-    return run_bounded(cmd, dir, timeout)
+    return run_bounded(confined_build(cmd, dir, deps), dir, timeout)
 
 
 def unbuilt(build: Path, modules: list[str]) -> list[str]:
@@ -316,12 +318,11 @@ def toolchain_dirs() -> list[Path]:
     return kept
 
 
-def confined(cmd: list[str], cwd: Path, writable: list[Path], readable: list[Path] = (),
-             env: dict | None = None) -> list[str]:
-    """`cmd` as `bwrap` runs it confined; see `run_confined`."""
-    kept = {k: v for k, v in tool_env().items() if k in ENV_KEPT}
-    args = ["bwrap", "--unshare-net", "--unshare-pid", "--die-with-parent", "--clearenv"]
-    for k, v in {**kept, **(env or {})}.items():
+def _confined(env: dict, more: list[str] = ()) -> list[str]:
+    """The start of every confined command: no network, its own process
+    table, only `env` of the environment, the system's directories."""
+    args = ["bwrap", "--unshare-net", "--unshare-pid", "--die-with-parent", *more, "--clearenv"]
+    for k, v in env.items():
         args += ["--setenv", k, v]
     args += ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
     for d in SYSTEM_DIRS:
@@ -329,12 +330,64 @@ def confined(cmd: list[str], cwd: Path, writable: list[Path], readable: list[Pat
             args += ["--symlink", os.readlink(d), d]
         elif os.path.isdir(d):
             args += ["--ro-bind", d, d]
+    return args
+
+
+def confined(cmd: list[str], cwd: Path, writable: list[Path], readable: list[Path] = (),
+             env: dict | None = None) -> list[str]:
+    """`cmd` as `bwrap` runs it confined; see `run_confined`."""
+    kept = {k: v for k, v in tool_env().items() if k in ENV_KEPT}
+    args = _confined({**kept, **(env or {})})
     for r in [*toolchain_dirs(), Path(cwd), *readable]:
         if os.path.exists(r):
             args += ["--ro-bind", str(r), str(r)]
     for w in writable:
         args += ["--bind", str(w), str(w)]
     return args + ["--chdir", str(cwd)] + cmd
+
+
+#: Where a build of contributed code finds its tree, the dependencies, the
+#: Lean installation and its home directory: the same on every machine.
+TREE_AT, DEPS_AT, ELAN_AT, HOME_AT = "/rave/tree", "/rave/deps", "/rave/elan", "/rave/home"
+#: Where such a build looks for programs, after Lean's.
+FIXED_PATH = "/usr/local/bin:/usr/bin:/bin"
+
+
+def confined_build(cmd: list[str], dir: Path, deps: Path | None) -> list[str]:
+    """`cmd` as `bwrap` runs it to build the tree `dir`, which holds
+    contributed code: confined as by `run_confined`, and shown the same
+    machine wherever it runs. The tree is at `TREE_AT` and writable, the
+    dependencies at `DEPS_AT`, Lean at `ELAN_AT`, the home directory is
+    empty, and the environment is fixed. A build runs the code of the files
+    it builds, and that code can look around; a file whose build depends on
+    what it sees would build on one machine and not on another. Here it
+    sees no path, variable or name that is this machine's own. It still
+    sees the system's directories, which Lean needs, and how fast and how
+    large the machine is.
+
+    Lean is put at `ELAN_AT` when it is installed by `elan`, which is what
+    is known to work from any path. Otherwise its directories are shown
+    where they are."""
+    tools = tool_env()
+    elan = Path(tools.get("ELAN_HOME") or Path.home() / ".elan")
+    lake = shutil.which("lake", path=tools["PATH"])
+    env = {"HOME": HOME_AT, "LANG": "C.UTF-8", "TZ": "UTC", "PATH": FIXED_PATH}
+    binds = []
+    if lake and Path(lake).parent == elan / "bin":
+        env.update(ELAN_HOME=ELAN_AT, PATH=f"{ELAN_AT}/bin:{FIXED_PATH}")
+        binds += ["--ro-bind", str(elan), ELAN_AT]
+    else:
+        gate = bin_dir()
+        found = [d for d in toolchain_dirs() if d != gate and d != elan]
+        if lake:
+            env["PATH"] = f"{Path(lake).parent}:{FIXED_PATH}"
+        for d in found:
+            binds += ["--ro-bind", str(d), str(d)]
+    args = _confined(env, ["--unshare-uts", "--hostname", "rave"])
+    args += binds + ["--tmpfs", HOME_AT, "--bind", str(dir), TREE_AT]
+    if deps:
+        args += ["--ro-bind", str(deps), DEPS_AT]
+    return args + ["--chdir", TREE_AT] + cmd
 
 
 def run_confined(cmd: list[str], cwd: Path, timeout: float, writable: list[Path] = (),

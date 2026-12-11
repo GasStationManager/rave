@@ -622,6 +622,16 @@ to change, and what runs next is given the place the bot knows. Without
 `bwrap` nothing is confined, and a project with dependencies is refused
 (below).
 
+A build is also shown the same machine wherever it runs. Its tree is at
+`/rave/tree`, the dependencies at `/rave/deps`, Lean at `/rave/elan`, its
+home directory is empty, and its search path, locale, time zone and host
+name are fixed; none of these is at the path it really has. So a file
+cannot come to build on one machine and not on another because of a path
+or a variable (§6.8). What a build can still tell of its machine is the
+contents of the system's directories, the kernel's own files, and how
+large and how fast it is. Lean is put at the fixed path when `elan`
+installed it; otherwise its directories are shown where they are.
+
 This is what makes a hosted runner usable (§11): a job there holds a token
 for the repository, and a build that could read the job's files and
 environment could take it.
@@ -980,16 +990,20 @@ and search path, nothing else of the file system. Measured on the toy
 project: built that way from two different directories, the build's code
 saw the same paths and nothing of either directory, and the 24 compiled
 files and build traces came out byte for byte the same
-(`experiments/layout/same_layout.sh`). The sandbox of §6.3
-does not do this yet: it binds the tree where it is, which is how the
-pull request of §6.7 could tell the hosted runner from another machine.
+(`experiments/layout/same_layout.sh`). The sandbox of §6.3 now does
+this. Before, it bound the tree where it was, and the directories above
+it showed through: that is how the pull request of §6.7 told the hosted
+runner from another machine. That pull request is now refused on every
+machine.
+
 That removes the accidents (an absolute path, a home directory, a search
 path). It does not stop a file that wants to tell machines apart: the
 build still sees the machine's system directories, which Lean needs, its
 processor count and its speed. Closing that takes the system directories
 from a fixed image as well, named by digest in the project's
 configuration, and even then a build near the time limit passes on one
-machine and not on another. Neither is built.
+machine and not on another. That is not built, and is not planned: a file
+that does get through is found and removed (above).
 
 A dependence on *when* cannot be caught at the merge: the build that
 passes today is the one that fails tomorrow. A second build under a
@@ -1136,7 +1150,7 @@ function defined by well-founded recursion, derived from its checked term,
 compiled and run (§12, item 6).
 
 Build-order steps 1 and 2 (§14), on Lean v4.36.0, a toy project with four
-roots (`tests/`, 51 tests, about fifteen minutes; two more are skipped unless
+roots (`tests/`, 52 tests, about fifteen minutes; two more are skipped unless
 asked for):
 
 - The core's checks (§13.3) on 3,000 generated projects and 6,000 generated
@@ -1211,7 +1225,13 @@ asked for):
   the kept builds, the gate's source, and a variable set in the bot's
   environment finds none of them, with a control that a failing step does
   fail the build; a tree whose link to the dependencies was pointed
-  elsewhere, with nothing of that place given to what runs next.
+  elsewhere, with nothing of that place given to what runs next. A build
+  step finds its tree, its home, the search path, the host name and the
+  time zone as fixed, and nothing at the paths its tree, the bot's
+  directory and Lean really have; a step that needs a directory above the
+  tree's real place, as the test pull request of §6.7 did, fails. The
+  Mathlib project of §6.3 builds and links with its dependencies at the
+  fixed path.
 - The bot as jobs that share only a remote repository
   (`tests/test_remote.py`, §6.7), and as jobs of a real repository on ten
   real pull requests (§6.7).
@@ -1242,9 +1262,10 @@ asked for):
   implicit, an instance and three mixed arguments, each linked and judged;
   48 pull request numbers handed out by eight bots at once, all distinct.
 - A merged file that stops building (`tests/test_broken.py`, §6.8): a
-  contribution whose build goes through only where a certain file exists,
-  merged with one that imports it and one that does not, then the file and
-  every kept build taken away. Status lists the two as broken and counts
+  contribution whose build goes through only where the search path has a
+  certain entry (the test changes what the sandbox gives, standing for what
+  a build can still see of its machine), merged with one that imports it
+  and one that does not, then the entry and every kept build taken away. Status lists the two as broken and counts
   the third; the ledger names both accounts once; a new pull request is
   merged and one importing the broken file refused; a root is linked;
   `excise` removes both, or one and then the other; main then builds from
@@ -1343,12 +1364,13 @@ Each has a proposed default for version 1.
     then did not build on a machine without it. A file that stops building
     after a date would do the same to every machine. Kept builds hide this
     until they are gone. The bot now goes on without such a file, says
-    whose it is, and can remove it (§6.8). Two things are open. The build
-    sandbox should show every build the same machine: the same layout,
-    measured to work on the toy project and not tried with Mathlib as a
-    dependency, and the same system directories, from a fixed image. And a
-    file whose build depends on the date is still accepted. Closing that
-    means keeping each contribution's compiled module from the gate's own
+    whose it is, and can remove it (§6.8), and every build is shown the
+    same paths and environment (§6.3), which stops this happening by
+    accident. Decided: no more than that for now. What would close the
+    rest: the system's directories from a fixed image, for a file that
+    looks at them on purpose; and for a file whose build depends on the
+    date, which is still accepted,
+    keeping each contribution's compiled module from the gate's own
     build, for good and by digest, and never building the file again while
     the toolchain and what it imports stay the same. That is storage the
     project must have somewhere (a branch, a release, an object store), and

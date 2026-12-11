@@ -74,8 +74,10 @@ offering a commit. `link` also generates the root's program, if `rave.toml`
 names one, and leaves it under `DIR/programs/R<k>/` once the link is on main. `program` builds it
 again from main alone and compares it with what the link recorded.
 
-A merged file that later stops building (its build looked at the machine or
-the clock) does not stop the project: `status` lists it as broken, the gate
+A build of contributed code sees the same paths and environment on every
+machine, so a file does not come to depend on where it was built by
+accident. A merged file that later stops building all the same (its build
+looked at the system or the clock) does not stop the project: `status` lists it as broken, the gate
 and links go on without it, and `excise --broken` removes it with what
 imports it (DESIGN §6.8).
 

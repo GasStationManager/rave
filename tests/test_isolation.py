@@ -156,6 +156,29 @@ class Reads(ProjectCase):
                 with self.subTest(name):
                     self.assertEqual(self.gate(command), "accept")
 
+    def test_a_build_sees_the_same_machine_everywhere(self):
+        # Its tree, Lean and its home are at fixed paths, and nothing is at
+        # the paths they really have: a file cannot come to depend on where
+        # it was built by accident.
+        tools = shell.tool_env()
+        elan = Path(tools.get("ELAN_HOME") or Path.home() / ".elan")
+        if Path(shutil.which("lake", path=tools["PATH"])).parent != elan / "bin":
+            self.skipTest("Lean is not installed by elan here")
+        for name, command in {
+            "where its tree is": f"test $(pwd -P) = {shell.TREE_AT}",
+            "the directories above its tree": f"test ! -e {self.bot.work}",
+            "the bot's directory": f"test ! -e {self.bot.state}",
+            "where Lean really is": f"test ! -e {elan} || test {elan} = {shell.ELAN_AT}",
+            # (No double quotes: the command is put into a Lean string.)
+            "the home directory": f"test $HOME = {shell.HOME_AT} && test -z $(ls -A $HOME)",
+            "the search path": f"case $PATH in *{shell.ELAN_AT}/bin:{shell.FIXED_PATH}) true;; *) false;; esac",
+            "the machine's name": "test $(cat /proc/sys/kernel/hostname) = rave",
+            "the time zone": "test $TZ = UTC",
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.gate(command), "accept")
+        self.assertEqual(self.gate(f"test -e {self.bot.work.parent.parent}"), "build_failed")
+
     def test_a_tree_is_not_asked_where_its_dependencies_are(self):
         # A build can point its own link to the dependencies anywhere. What
         # runs on the tree afterwards is given the place the bot knows.

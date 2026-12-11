@@ -140,11 +140,15 @@ class Bot:
 
     def _give_deps(self, dir: Path) -> None:
         """Let a tree that will hold contributed code see the dependencies.
-        It gets a link, and its builds are confined to the tree itself."""
+        It gets a link to where its builds find them (`shell.DEPS_AT`): a
+        build is confined to the tree and sees the same paths on every
+        machine. Outside a build the link leads nowhere, and nothing
+        follows it: what reads the tree afterwards is told where the
+        dependencies are."""
         link = dir / ".lake" / "packages"
         if self.deps and not link.is_symlink() and not link.exists():
             link.parent.mkdir(parents=True, exist_ok=True)
-            link.symlink_to(self.deps)
+            link.symlink_to(shell.DEPS_AT)
 
     def _intact(self, commit: str) -> bool:
         m = self.manifests / f"{commit}.json"
