@@ -27,6 +27,8 @@ calls.append(sys.argv[1:])
 json.dump(calls, open(log, "w"))
 if sys.argv[1:4] == ["api", "-X", "POST"] and sys.argv[4].endswith("/pulls"):
     print(40 + sum(1 for c in calls if c[:3] == ["api", "-X", "POST"]))
+elif sys.argv[1:4] == ["api", "-X", "PATCH"]:
+    pass
 elif sys.argv[1:3] == ["pr", "ready"]:
     sys.exit(int(os.environ.get("FAKE_GH_READY", "0")))
 else:

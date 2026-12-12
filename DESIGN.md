@@ -1167,7 +1167,7 @@ because alternatives are useful at link time. A project can turn this off.
   touched, except that `claim` writes the starting files where there are
   none: commits are made without a checkout, the remote's main is kept in
   a ref of the tool's own, and builds are under `.git/rave`. A worker's
-  loop (§8.4) is these four commands around whatever writes the term.
+  loop (§8.5) is these four commands around whatever writes the term.
 - **From hole-style files** (to build): take a file whose holes are
   declarations with `sorry` or `by vibe` as their body, as `vibe`'s plan
   mode leaves it, and turn each into an interface file and an argument of
@@ -1265,13 +1265,88 @@ a judgement for whoever writes the estimates.
 
 **Both ways of working then read one list.** A person or agent choosing
 for itself reads the ranked work list in the state document. A donated
-worker runs a loop with its own agent and its own keys: read the state,
-take the first entry it can, claim it, write the term, run the gate
-locally, send (the four commands of §8.3). Nothing of a donor's is handed
-to the maintainer. What is left for a maintainer's orchestrator is
-judgement: writing plans for interfaces nobody fills directly, estimates,
-and noticing an interface with many refused attempts or lapsed claims, to
-plan it again or have it tested for a refutation. Neither is built.
+worker takes its first entry (§8.5).
+
+### 8.5 A worker, and a maintainer's loop
+
+**A worker** is the four commands of §8.3 in a loop around an agent
+(`rave worker`, `rave/worker.py`). It runs where the donor runs it, with
+the donor's agent and keys; nothing of a donor's is handed to the
+maintainer, and the project trusts nothing a worker says: its gate decides
+as for any pull request.
+
+    python3 -m rave worker -C CLONE --agent 'my-agent {task}' --max 5
+
+One turn of the loop: read the state; take the first entry of the ranked
+list that this clone holds no claim on (entries ranked through a plan of
+theirs are left to that plan's requirements); claim it, which opens the
+draft pull request and writes the file to start from; write the task as a
+file and run the agent on it; run the gate here on what the agent wrote;
+on a refusal run the agent again, told what the gate said, up to
+`--rounds` times; then send it, or give the claim up by closing the pull
+request. The files of an attempt given up stay in the clone.
+
+The agent is any shell command, run in the clone. It gets the task as a
+file (`{task}` in the command, `$RAVE_TASK`) and the names in
+`$RAVE_INTERFACE`, `$RAVE_PR`, `$RAVE_FILE`, `$RAVE_CHECK`. The task
+(`rave/prompts/`) says what a solution is, quotes the interface's file,
+names the one file to write and the command that checks it. The quoted
+file was written by another contributor, so the task marks it as data;
+that is a request to the agent and no protection. The protection is the
+donor's: give the agent no more access than the clone and the check.
+
+Parallel workers need nothing more. Each reads the same list; each claim
+raises its interface's number (§8.4), so the next worker's first entry is
+another one. Two workers that start in the same minute can take the same
+entry; one of the two contributions is then a second solution, which the
+gate accepts and the status does not need.
+
+**Tasks.** `--task fill` (the default) asks for a term of the interface.
+`--task plan` asks for a split into smaller interfaces the agent
+declares, and `--task refute` for a term of `<interface> → False`. Given
+more than once, the next task is tried under the same claim when the one
+before came to nothing.
+
+**What needs a second look.** The state says, per interface, what was
+tried before (`tried`): the pull requests that claimed it and are neither
+on main nor a standing claim now (closed, lapsed, or moved to another
+interface), and how often the gate refused a pull request that claimed
+it. Both are read off the ledger, so they are known only where the bot's
+ledger and the open pull requests are: in the project's own job. An open
+interface with `attention_after` or more dropped claims (3, or
+`[coordination] attention_after` in `rave.toml`) is on the list
+`attention`, and marked on the page. It is information for whoever picks
+work. It moves no rank: a worker that failed says little about the next
+one, and an interface nobody can fill should be planned, not avoided.
+
+**A maintainer's loop** is then the same worker pointed at that list:
+
+    python3 -m rave worker -C CLONE --attention --task plan --task refute --agent ... --wait 600
+
+For each interface that workers gave up on, an agent of the maintainer's
+writes a plan, whose smaller interfaces go on the work list for the pool;
+or, if it finds none, tries to refute the interface. A plan or refutation
+from this loop is a contribution like any other: it goes through the
+gate, by pull request, under the maintainer's account. The maintainer's
+other levers are data on main: `[estimates]`, and the roots themselves.
+
+There is no dispatcher that assigns work to workers, and no channel
+between the loop and the pool other than the repository: the ranked list
+and the claims are the assignment. What this gives up is central
+judgement of which worker suits which interface; what it keeps is that a
+donor's worker needs no account with the maintainer and no trust from
+them.
+
+Run for real once, on the test repository of §6.7: one worker with a
+headless coding agent as its command, allowed to edit files in the clone
+and to run the check and nothing else. It took the one open root (the
+maximum of a non-empty list, with its property), opened the draft pull
+request, and the agent's first file was accepted by the gate in the clone;
+the worker pushed it, and the project's job accepted and merged it. One
+step was done by hand: marking the pull request ready, which the `gh`
+command could not do from the sandbox this ran in. Not run: several
+workers at once, a second round after a refusal with a real agent, and
+the maintainer's loop on a real list (the tests script all three).
 
 ## 9. Ledger: credit and audit
 
@@ -1512,6 +1587,17 @@ asked for):
   project's bot; a plan's starting files; existing files not overwritten;
   the clone's branches, HEAD and index unchanged; and what is refused
   outright. Against a real hosting service: §6.7.
+- A worker's loop (`tests/test_worker.py`, §8.5), with a script for an
+  agent and the same stand-in for the hosting service: the first three
+  entries of the list taken in its order; a plan sent where the agent
+  wrote one, with the interface it declares, and that interface taken on
+  the next run; a second round told what the gate said of the first, and
+  accepted; a claim given up and its pull request closed where the agent
+  wrote nothing; a refutation's starting file; two tasks under one claim;
+  everything sent then accepted and merged by the project's bot. What
+  was tried before and the list for a second look are in
+  `tests/test_blueprint.py`: a claim that stands, one that lapsed, pull
+  requests closed, a refusal at the gate, the threshold from `rave.toml`.
 - An earlier experiment with Lean's separate code generator
   (`experiments/codegen/`), which the generator of §6.6 replaced.
 
@@ -1823,12 +1909,13 @@ the Lean kernel and compiler, the strong-tier tools, GitHub.
    of a test repository. Open: forks, dependencies, and a main that does
    not build (§12, item 14).
 4. **The state of the project, published** (§8.1), with claims (§8.2),
-   the contributor's commands (§8.3) and the ranking (§8.4). Built. Then,
-   in order: the worker loop; the maintainer's orchestrator. Contributions
-   from hole-style files, with `vibe` as the first client, when a party
-   needs them.
+   the contributor's commands (§8.3), the ranking (§8.4), and the worker
+   with the maintainer's loop (§8.5). Built. Contributions from hole-style
+   files, with `vibe` as the first client, when a party needs them.
 5. **Orchestrator adapter**: an open interface as the root goal of a private
-   swarm.
+   swarm. A swarm that can be started by a shell command is a worker's
+   agent already (§8.5); what is left is one that keeps its own tree of
+   subgoals and publishes parts of it as plans.
 6. **Pilot**: a small verified library, three parties on different harnesses
    (two swarms on different model families, and single-agent `vibe`), a real
    repository and the real gate. A verified root alone shows little: one

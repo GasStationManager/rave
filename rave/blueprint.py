@@ -23,6 +23,8 @@ DIAGRAM_NODES = 150
 #: What a standing claim adds to the work of the interface it is on, in the
 #: ranking, unless the project says otherwise (`claim_penalty`).
 CLAIM_PENALTY = 1
+#: After this many claims on an interface came to nothing, it needs a second look.
+ATTENTION_AFTER = 3
 #: How long a claim stands with nothing happening on its pull request,
 #: unless the project says otherwise (`claim_ttl_hours` under `[coordination]`).
 CLAIM_TTL_HOURS = 72
@@ -152,6 +154,30 @@ def state(bot, repository: str | None = None, pulls: list[dict] | None = None,
         next(i for i in interfaces if i["name"] == cl["interface"])["claims"].append(
             {k: v for k, v in cl.items() if k != "interface"})
 
+    # What was tried and came to nothing, off the ledger: pull requests that
+    # claimed an interface and are neither on main nor a standing claim now
+    # (closed, lapsed, or claiming something else), and the gate's refusals
+    # of those that claimed it. Known only where the open pull requests are.
+    after = said.get("attention_after")
+    if isinstance(after, bool) or not isinstance(after, int) or after < 1:
+        after = ATTENTION_AFTER
+    attention = None
+    if claimed is not None:
+        log = bot.ledger()
+        refusals: dict[int, int] = {}
+        for e in log:
+            if e["event"] == "gate" and not e.get("dry_run") and e["decision"]["decision"] != "accept":
+                refusals[e["pr"]] = refusals.get(e["pr"], 0) + 1
+        for i in interfaces:
+            ever = sorted({e["pr"] for e in log if e["event"] == "claim" and e["interface"] == i["name"]}
+                          | {cl["pr"] for cl in i["claims"]})
+            standing_now = {cl["pr"] for cl in i["claims"] if not cl["expired"]}
+            i["tried"] = {"dropped": [n for n in ever if n not in merged and n not in standing_now],
+                          "refusals": sum(refusals.get(n, 0) for n in ever)}
+    else:
+        for i in interfaces:
+            i["tried"] = None
+
     # The order to take the work in (the core's ranking): standing claims
     # and estimates move it, and nothing else reads them.
     standing = {i["name"]: sum(1 for cl in i["claims"] if not cl["expired"]) for i in interfaces}
@@ -164,6 +190,9 @@ def state(bot, repository: str | None = None, pulls: list[dict] | None = None,
         i.update(number=ranked["numbers"].get(i["name"]), rank=at_, direct=e.get("direct"),
                  score=e.get("score"), via=e.get("via"))
     work = [e["iface"] for e in ranked["entries"]]
+    if claimed is not None:
+        attention = [n for n in work
+                     if len(next(i for i in interfaces if i["name"] == n)["tried"]["dropped"]) >= after]
 
     contributions = [{
         "id": k["id"], "author": bot.author_of(k["id"]),
@@ -184,6 +213,7 @@ def state(bot, repository: str | None = None, pulls: list[dict] | None = None,
         "schema": SCHEMA, "repository": repository, "main": main, "roots": c["roots"],
         "interfaces": interfaces, "contributions": contributions, "work": work,
         "claims": claimed, "claim_ttl_hours": ttl, "claim_penalty": penalty, "estimates": estimates,
+        "attention": attention, "attention_after": after,
         "links": sorted(links, key=lambda l: l["revision"]),
         "broken": {"prs": c["broken"]["removed"], "modules": c["broken"]["modules"]},
         "unreadable": c["refused"], "alarm": at["compiled"]["alarm"],
@@ -283,7 +313,10 @@ def markdown(s: dict) -> str:
                 "The list is in the order to take it. *To a root* is the least work left, in interfaces "
                 "still to solve, on a way to a root that solves this one directly; a standing claim counts "
                 f"as {s['claim_penalty']} more, so that the next to come looks elsewhere first. An entry "
-                "without a number has a plan that leads somewhere: it is ranked through what the plan needs.", "",
+                "without a number has a plan that leads somewhere: it is ranked through what the plan needs."
+                + (f" ⚠ marks an interface that {s['attention_after']} or more claims were dropped on: it may be "
+                   "too large for one contribution and want a plan, or it may ask for something that cannot be had."
+                   if s["attention"] else ""), "",
                 "| | interface | what it asks for | to a root | needed by | plans so far | claimed by |",
                 "|---|---|---|---|---|---|---|"]
         for name in s["work"]:
@@ -291,6 +324,8 @@ def markdown(s: dict) -> str:
             need = "a root" if i["root"] else ", ".join(_pr(s, n) for n in i["required_by"] if not by_id[n]["dead"])
             plans = ", ".join(_pr(s, n) + (" (dead)" if by_id[n]["dead"] else "") for n in i["plans"]) or "none"
             score = "" if i["score"] is None else str(i["score"])
+            if name in (s["attention"] or []):
+                score += f" ⚠ {len(i['tried']['dropped'])} claims dropped"
             out.append(f"| {i['rank']} | {_name(s, i)} | {_cell(i['doc']) or '(no comment)'} | {score} | {need} "
                        f"| {plans} | {_claims(s, i)} |")
         out += ["", "**To work on one**, say so first: open a draft pull request whose description has the line "

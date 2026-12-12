@@ -190,9 +190,13 @@ class Blueprint(unittest.TestCase):
         self.assertEqual([(i[n]["number"], i[n]["score"]) for n in s["work"]], [(3, 3), (3, 3)])    # two claims each
         one = blueprint.state(bot, "someone/project", pulls[:1], now=t0)
         self.assertEqual(one["work"], ["Spec.Report", "Spec.MaxSpec"])
-        ranking = ("claims", "rank", "number", "direct", "score", "via")
-        self.assertEqual({k: v for k, v in s.items() if k not in ("claims", "interfaces", "work")},
-                         {k: v for k, v in bare.items() if k not in ("claims", "interfaces", "work")})
+        ranking = ("claims", "rank", "number", "direct", "score", "via", "tried")
+        self.assertEqual({k: v for k, v in s.items() if k not in ("claims", "interfaces", "work", "attention")},
+                         {k: v for k, v in bare.items() if k not in ("claims", "interfaces", "work", "attention")})
+        # What was tried before is known only with the pull requests, and nothing was yet.
+        self.assertEqual((bare["attention"], i["Spec.Report"]["tried"]), (None, {"dropped": [103], "refusals": 0}))
+        self.assertEqual(s["attention"], [])
+        self.assertTrue(all(x["tried"] is None for x in bare["interfaces"]))
         self.assertEqual([{k: v for k, v in x.items() if k not in ranking} for x in s["interfaces"]],
                          [{k: v for k, v in x.items() if k not in ranking} for x in bare["interfaces"]])
         files = blueprint.render(s)
@@ -240,6 +244,27 @@ class Blueprint(unittest.TestCase):
                          [("claim_expired", 101), ("claim_expired", 102), ("claim_expired", 102), ("claim_expired", 105)])
         blueprint.note_claims(bot, bare)    # claims not read: nothing to say
         self.assertEqual(len(bot.ledger()), before + 10)
+        # What came of them. One was refused at the gate; then all the pull requests are
+        # closed. Three claims dropped on one interface: it needs a second look.
+        bot.open_pr("niaj", 105)
+        self.assertEqual(bot.submit(105, self.hub.rev("refs/heads/main"))["decision"], "refuse")
+        gone = blueprint.state(bot, "someone/project", [], now=t0)
+        g = {x["name"]: x["tried"] for x in gone["interfaces"]}
+        self.assertEqual(g["Spec.MaxSpec"], {"dropped": [101, 102], "refusals": 0})
+        self.assertEqual(g["Spec.Report"], {"dropped": [102, 103, 105], "refusals": 1})
+        self.assertEqual((gone["attention"], gone["attention_after"]), (["Spec.Report"], 3))
+        self.assertEqual(gone["work"], bare["work"])           # it changes no order
+        md = blueprint.markdown(gone)
+        self.assertIn("⚠ 3 claims dropped", md)
+        self.assertIn("it may be too large for one contribution", md)
+        self.assertNotIn("⚠", blueprint.markdown(s))
+        # A claim that stands is not dropped, and one that lapsed is.
+        self.assertEqual({x["name"]: x["tried"]["dropped"] for x in
+                          blueprint.state(bot, None, pulls, now=t0)["interfaces"] if x["tried"]["dropped"]},
+                         {"Spec.Report": [103]})
+        with unittest.mock.patch.object(type(bot.hub), "config",
+                                        lambda *a: {**real(*a), "coordination": {"attention_after": 2}}):
+            self.assertEqual(blueprint.state(bot, None, [], now=t0)["attention"], ["Spec.MaxSpec", "Spec.Report"])
 
     def test_6_claims_from_a_job(self):
         job = self.tmp / "job6"

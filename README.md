@@ -119,6 +119,19 @@ that the next to come looks elsewhere first. Maintainers can say how much
 work an interface is in `rave.toml` (`[estimates]`, `"Spec.Report" = 5`).
 None of this is read by the gate (DESIGN §8.4).
 
+**A worker** is those commands in a loop around an agent of yours, with
+your keys: take the first entry of the list, claim it, let the agent
+write, run the gate here, send it or give the claim up.
+
+    python3 -m rave worker -C CLONE --agent 'my-agent {task}' --max 5
+
+The agent is any shell command, run in the clone; `{task}` is a file that
+says what to do and how to check it. Several workers spread over the list
+by themselves, since each claim sends the next worker elsewhere. For
+maintainers, `--attention --task plan --task refute` aims the same loop at
+the interfaces that workers gave up on, to split them or to show that they
+cannot be met (DESIGN §8.5).
+
 A project that requires other packages (Mathlib) needs them prepared once,
 for the manifest on main, in a tree where no contributed code is built: for
 Mathlib, `lake update` in a directory holding the project's `lakefile.toml`,

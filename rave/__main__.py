@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import blueprint, contribute
+from . import blueprint, contribute, worker
 from .bot import Bot
 from .remote import LedgerBranch, RemoteHub
 from .shell import ShellError, core
@@ -125,10 +125,28 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--pr", type=int)
     p.add_argument("--branch", help="the pull request's branch, if it was not opened by `claim`")
     p.add_argument("--unchecked", action="store_true", help="send without running the gate here")
+    p = clone_cmd("worker", "for a contributor or a maintainer: let an agent of yours take work off the "
+                            "project's list: claim, write, check here, send")
+    p.add_argument("--agent", required=True, metavar="CMD",
+                   help="the agent, as a shell command run in the clone; {task} is the file with its task "
+                        "(also $RAVE_TASK). Give it no more access than the clone: the task quotes files "
+                        "other contributors wrote")
+    p.add_argument("--task", action="append", choices=worker.TASKS, metavar="TASK",
+                   help="fill (default), plan or refute; given more than once, the next is tried under "
+                        "the same claim when the one before came to nothing")
+    p.add_argument("--only", nargs="+", default=[], metavar="INTERFACE", help="take only these")
+    p.add_argument("--attention", action="store_true",
+                   help="take only what the state says needs a second look (claims dropped on it)")
+    p.add_argument("--max", type=int, default=1, help="how many interfaces to take (default 1)")
+    p.add_argument("--rounds", type=int, default=2,
+                   help="how often the agent is run on one task, told what the gate here said (default 2)")
+    p.add_argument("--timeout", type=float, default=3600, help="seconds one run of the agent may take")
+    p.add_argument("--wait", type=float, default=0, metavar="SECONDS",
+                   help="when nothing is to be taken, look again after this long instead of stopping")
 
     a = ap.parse_args(argv)
     try:
-        if a.cmd in ("work", "claim", "check", "send"):
+        if a.cmd in ("work", "claim", "check", "send", "worker"):
             return contributor(a)
         if a.cmd == "selfcheck":
             r = core({"op": "selfcheck", "n": a.n, "seed": a.seed})
@@ -163,6 +181,10 @@ def contributor(a: argparse.Namespace) -> int:
     elif a.cmd == "claim":
         out, ok = clone.claim(a.interface, a.needs, a.pr), True
         text = contribute.show_claim(out)
+    elif a.cmd == "worker":
+        out = worker.run(clone, a.agent, a.task or ["fill"], a.only, a.attention, a.max, a.rounds, a.timeout,
+                         a.wait, log=lambda line: print(line, file=sys.stderr, flush=True))
+        ok, text = bool(out) and all(d["outcome"] == "sent" and d["ready"] for d in out), worker.show(out)
     elif a.cmd == "check":
         out = clone.check(a.pr)
         ok, text = out["decision"] == "accept", contribute.show_check(out)
