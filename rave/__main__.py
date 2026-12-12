@@ -27,7 +27,10 @@ def show_status(s: dict) -> str:
     lines.append("open (work list):")
     lines += [f"  {i}" for i in s["open"]] or ["  (none)"]
     if s["refuted"]:
-        lines.append("refuted: " + ", ".join(s["refuted"]))
+        how = lambda i: [f"P{n}" for n in s["refutations"].get(i, [])]
+        lines.append("refuted: " + ", ".join(
+            i + (f" (by {how(i)[0]}" + (f" through {', '.join(how(i)[1:])}" if how(i)[1:] else "") + ")" if how(i) else "")
+            for i in s["refuted"]))
     if s["dead"]:
         lines.append("dead plans: " + ", ".join(f"P{d}" for d in s["dead"]))
     if s["broken"]["modules"]:

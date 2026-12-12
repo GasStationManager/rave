@@ -61,10 +61,40 @@ def workList (roots : List Iface) (cs : List Contribution) : Bool :=
   st.open_.all (fun i => !solved cs i && !refuted cs i) &&
   -- everything listed is a root or is required by a live plan for something listed
   st.open_.all (fun i => roots.contains i ||
-    cs.any fun c => c.requires.contains i && !dead cs c && c.provides != i && st.open_.contains c.provides) &&
+    cs.any fun c => c.requires.contains i && !dead (facts cs) c && c.provides != i && st.open_.contains c.provides) &&
   -- and everything such a plan requires that is still open is listed
-  cs.all fun c => !(st.open_.contains c.provides && !dead cs c && !c.requires.contains c.provides) ||
+  cs.all fun c => !(st.open_.contains c.provides && !dead (facts cs) c && !c.requires.contains c.provides) ||
     c.requires.all fun r => solved cs r || refuted cs r || st.open_.contains r
+
+/-- `refuted_sound_stmt`, with the world as a list. Vacuous unless every
+judgment is true in it and `⊥` is not. -/
+def refutedSound (world : List Iface) (cs : List Contribution) (is : List Iface) : Bool :=
+  !cs.all (trueIn world) || world.contains bottom ||
+    is.all fun i => !(refuted cs i && world.contains i)
+
+/-- `refuted_direct_stmt` and `refuted_back_stmt`, the latter for each
+merged contribution and each interface it requires. -/
+def refutedSteps (cs : List Contribution) : Bool :=
+  cs.all fun c =>
+    (!(c.provides == bottom && c.requires.length == 1) || c.requires.all (refuted cs)) &&
+    (!refuted cs c.provides ||
+      c.requires.all fun i => !(c.requires.all fun r => r == i || solved cs r) || refuted cs i)
+
+/-- `refuted_needs_bottom_stmt`, `refutation_enough_stmt`,
+`facts_refuted_stmt` and `status_refuted_stmt`, on these interfaces. -/
+def refutedFacts (roots : List Iface) (cs : List Contribution) (is : List Iface) : Bool :=
+  let f := facts cs
+  let st := status roots cs
+  st.refuted.all (fun i => (ifacesIn roots cs).contains i && refuted cs i) &&
+  (bottom :: is ++ ifacesIn roots cs).all fun i =>
+    f.isRefuted i == refuted cs i &&
+    (!(refuted cs i && i != bottom) || cs.any (·.provides == bottom)) &&
+    (!((ifacesIn roots cs).contains i && refuted cs i) || st.refuted.contains i) &&
+    (if refuted cs i then
+       let used := refutation cs i
+       used.all (fun k => cs.any (·.id == k)) && refuted (cs.filter fun c => used.contains c.id) i &&
+       (st.alarm || !st.refuted.contains i || st.refutations.lookup i == some used)
+     else refutation cs i == [])
 
 /-- `rank_same_list_stmt` and `rank_ordered_stmt`. -/
 def rankList (roots : List Iface) (cs : List Contribution) (g : Guidance) : Bool :=
@@ -84,7 +114,7 @@ def numbersSound (roots : List Iface) (cs : List Contribution) (g : Guidance) : 
     (if solved cs i then numberOf n i == some 0
      else if refuted cs i then numberOf n i == none
      else match numberOf n i with | some k => 1 ≤ k | none => false) &&
-    numberOf n i == numberAt cs (witnesses cs) g (leavesOf roots cs g) n i
+    numberOf n i == numberAt cs (facts cs) g (leavesOf roots cs g) n i
 
 /-- `rank_scored_stmt`. -/
 def rankScored (roots : List Iface) (cs : List Contribution) (g : Guidance) : Bool :=

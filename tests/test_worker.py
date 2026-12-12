@@ -150,6 +150,10 @@ class Worker(unittest.TestCase):
         self.assertEqual(worker.candidates(s, "plan"), ["C", "D", "A", "B"])
         self.assertEqual(worker.candidates(s, "plan", attention=True), ["A", "B"])
         self.assertEqual(worker.candidates(s, only=["B", "Z"]), ["B"])             # asked for by name
+        # A refuter can be sent to what follows from an interface, which nothing needs solved.
+        s["interfaces"] += [{"name": "N", "score": None, "state": "idle"}, {"name": "M", "score": None, "state": "solved"}]
+        self.assertEqual(worker.candidates(s, "refute", only=["N", "M", "Z"]), ["N"])
+        self.assertEqual(worker.candidates(s, "fill", only=["N"]), [])
 
 
 if __name__ == "__main__":

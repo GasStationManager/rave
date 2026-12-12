@@ -26,6 +26,17 @@ The gate accepts it when the file is a Lean module (`module` on its first
 line) in the namespace `Contrib.P{n}`, `term` has that type, and there is
 no `sorry`, no axiom and nothing unsafe.
 
+If the interface is too large to refute in one piece, there is a second
+way. State something that would follow from it and looks false, as a new
+interface in a file `Iface/P{n}/<Name>.lean` (a type, with a comment that
+says what it asserts), and prove that it follows:
+
+    def term (x : {iface}) : Iface.P{n}.<Name> := ...
+
+Once anyone refutes that consequence, this interface counts as refuted.
+Choose a consequence that is clearly smaller than the whole, and say in
+its comment why you expect it to be false.
+
 If you find no refutation, do not write one. Leave the file as it is and
 say what you tried: that the interface survived is worth knowing.
 

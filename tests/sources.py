@@ -184,6 +184,31 @@ def term (x : Iface.P@X@.Neg) : False := Nat.not_lt_zero _ x.property
 end Contrib.P@N@
 """
 
+# Something `Neg` follows from, with no refutation of its own; and a plan that needs it.
+DEEP = """module
+namespace Iface.P@N@
+@[expose] public def Deep : Type := { n : Nat // n + 1 < 1 }
+end Iface.P@N@
+"""
+
+DEEP_TO_NEG = """module
+public import Iface.P@X@.Neg
+public import Iface.P@D@.Deep
+public section
+namespace Contrib.P@N@
+def term (d : Iface.P@D@.Deep) : Iface.P@X@.Neg := ⟨d.val, by have := d.property; omega⟩
+end Contrib.P@N@
+"""
+
+DEEP_PLAN = """module
+public import Spec.Pos
+public import Iface.P@D@.Deep
+public section
+namespace Contrib.P@N@
+def term (d : Iface.P@D@.Deep) : Spec.Pos := ⟨d.val + 1, Nat.succ_pos _⟩
+end Contrib.P@N@
+"""
+
 GOOD_TERM = "def term : Spec.Pos := ⟨1, by decide⟩"
 
 

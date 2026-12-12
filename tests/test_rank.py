@@ -88,6 +88,37 @@ class Rank(unittest.TestCase):
         r = rank(["R", "S"], TWO + [c(3, "D")])
         self.assertEqual((r["order"], r["numbers"]["S"], r["numbers"]["D"]), (["A", "B", "C", "R"], 0, 0))
 
+    def test_a_refutation_passes_back(self):
+        status = lambda roots, cs: core({"op": "status", "roots": roots, "contributions": cs})
+        # N follows from A, and N is refuted: so is A, with no refutation of its own.
+        # The plan for R that needs A is dead, and B, which only it needed, is no work.
+        cs = [c(1, "R", "A", "B"), c(2, "N", "A"), c(3, "False", "N")]
+        s = status(["R"], cs)
+        self.assertEqual((s["refuted"], s["refutations"]), (["A", "N"], {"A": [3, 2], "N": [3]}))
+        # (P2 is dead as a plan too: it can never be used to solve N.)
+        self.assertEqual((s["dead"], s["open"], s["alarm"]), ([1, 2], ["R"], False))
+        r = rank(["R"], cs)
+        self.assertEqual((r["order"], r["numbers"]["A"], r["numbers"]["R"]), (["R"], None, 1))
+        # Through several steps, and not before the last is there.
+        chain = [c(1, "N1", "A"), c(2, "N2", "N1"), c(3, "N3", "N2")]
+        self.assertEqual(status(["A"], chain)["refuted"], [])
+        s = status(["A"], chain + [c(4, "False", "N3")])
+        self.assertEqual(s["refutations"]["A"], [4, 3, 2, 1])
+        self.assertEqual((s["refuted"], s["open"]), (["A", "N1", "N2", "N3"], []))
+        # What needs something else as well passes nothing back while that is open:
+        # N follows from A and X together. Once X is solved, it follows from A.
+        cs = [c(1, "N", "A", "X"), c(2, "False", "N")]
+        self.assertEqual(status(["A"], cs)["refuted"], ["N"])
+        s = status(["A"], cs + [c(3, "X")])
+        self.assertEqual((s["refuted"], s["refutations"]["A"], s["alarm"]), (["A", "N"], [2, 1, 3], False))
+        # Refuting what an interface is solved FROM says nothing of the interface:
+        # a plan is one way to solve it, and there may be others.
+        s = status(["R"], [c(1, "R", "A"), c(2, "False", "A")])
+        self.assertEqual((s["refuted"], s["dead"], s["open"]), (["A"], [1], ["R"]))
+        # If a contradiction follows from nothing, the alarm is on and everything is refuted.
+        s = status(["R", "Q"], [c(1, "A"), c(2, "False", "A")])
+        self.assertEqual((s["alarm"], s["refuted"], s["open"]), (True, ["R", "Q", "A"], []))
+
 
 if __name__ == "__main__":
     unittest.main()

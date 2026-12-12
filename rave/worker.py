@@ -40,10 +40,15 @@ def candidates(s: dict, task: str = "fill", only: list[str] = (), attention: boo
     """What a worker may take, in the order to take it. For filling: the
     work list as ranked, without the entries that are ranked through a plan
     of theirs. For planning and refuting: every open entry, or with
-    `attention` those the state says need a second look."""
+    `attention` those the state says need a second look. A refuter can also
+    be sent, by name, to an interface nothing needs."""
     by_name = {i["name"]: i for i in s["interfaces"]}
     names = [n for n in (s.get("attention", []) if attention else s["work"]) if n in by_name]
-    if only:
+    if task == "refute" and only and not attention:
+        # Something that follows from an interface is on no work list (nothing needs
+        # it solved), and refuting it refutes the interface: it can be named.
+        names = [n for n in only if n in by_name and by_name[n].get("state") in ("open", "idle")]
+    elif only:
         names = [n for n in names if n in only]
     elif task == "fill" and not attention:
         names = [n for n in names if by_name[n].get("score") is not None]

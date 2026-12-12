@@ -258,6 +258,22 @@ def caseRound (seed : Nat) (r : Report) : Report := Id.run do
     -- Control: taking the first merged provider fails to link something solved.
     r := r.count "control: first-merged cannot link a solved interface"
       (solved c.cs i && (link c.cs (firstMerged c) i).isNone)
+  -- Refutations, direct and derived, on both projects. `Spec.Other` is an
+  -- interface nothing speaks of.
+  r := r.check "refuted_sound" seed (Checks.refutedSound c.world honest c.ifaces)
+  for p in [c, planned] do
+    r := r.check "refuted_steps" seed (Checks.refutedSteps p.cs)
+    r := r.check "refuted_facts" seed (Checks.refutedFacts p.roots p.cs ("Spec.Other" :: p.ifaces))
+    let direct := fun i => p.cs.any fun k => k.provides == bottom && k.requires == [i]
+    let derived := (status p.roots p.cs).refuted.filter fun i => !direct i
+    r := r.count "refuted: something is" !(status p.roots p.cs).refuted.isEmpty
+    r := r.count "refuted: by what follows from it, with no refutation of its own"
+      (!(status p.roots p.cs).alarm && !derived.isEmpty)
+    r := r.count "refuted: through more than one contribution"
+      (!(status p.roots p.cs).alarm && (status p.roots p.cs).refutations.any fun (_, used) => used.length > 1)
+    r := r.count "refuted: a plan is dead by a derived refutation"
+      (!(status p.roots p.cs).alarm && p.cs.any fun k => dead (facts p.cs) k && k.requires.all fun i => !direct i)
+  r := r.count "refuted, honest: something is" (c.ifaces.any (refuted honest))
   r := r.check "work_list" seed (Checks.workList c.roots c.cs)
   r := r.count "work list not empty" !(status c.roots c.cs).open_.isEmpty
   r := r.count "work list: a plan that requires what it provides"
@@ -278,12 +294,12 @@ def caseRound (seed : Nat) (r : Report) : Report := Id.run do
   r := r.count "rank: a number comes from a plan" (plain.any (·.via.isSome))
   r := r.count "rank: an entry is not priced (it has a plan that leads somewhere)" (plain.any (·.direct.isNone))
   r := r.count "rank: estimates or claims change the order" (ranked.map (·.iface) != plain.map (·.iface))
-  let circled := (ifacesIn planned.roots planned.cs).filter fun i => isOpen planned.cs (witnesses planned.cs) i &&
-    !(livePlans planned.cs i).isEmpty && (leavesOf planned.roots planned.cs {}).contains i
+  let circled := (ifacesIn planned.roots planned.cs).filter fun i => isOpen (facts planned.cs) i &&
+    !(livePlans planned.cs (facts planned.cs) i).isEmpty && (leavesOf planned.roots planned.cs {}).contains i
   r := r.count "rank: an interface whose plans all go in a circle" !circled.isEmpty
   r := r.count "rank: an interface that waits for a circle and is no leaf"
-    ((ifacesIn planned.roots planned.cs).any fun i => isOpen planned.cs (witnesses planned.cs) i && !circled.contains i &&
-      (livePlans planned.cs i).any fun k => k.requires.any circled.contains)
+    ((ifacesIn planned.roots planned.cs).any fun i => isOpen (facts planned.cs) i && !circled.contains i &&
+      (livePlans planned.cs (facts planned.cs) i).any fun k => k.requires.any circled.contains)
   r := r.count "rank: a plan with more than one open requirement"
     (plain.any fun e => match e.number with | some k => k > 1 | none => false)
   for k in c.cs do

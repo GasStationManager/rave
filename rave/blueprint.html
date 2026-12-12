@@ -245,7 +245,7 @@ function select(id) {
       (i.tried && (i.tried.dropped.length || i.tried.refusals) ? `<p>Tried before: ${i.tried.dropped.length ? "claims dropped: " + i.tried.dropped.map(pr).join(", ") : "no claim dropped"}; refusals at the gate: ${i.tried.refusals}.${(S.attention || []).includes(i.name) ? " ⚠ This may want a plan, or a test for a refutation." : ""}</p>` : "") +
       (i.claims.length ? `<h2>Claimed by</h2>` + i.claims.map((c) => `<div>${pr(c.pr)} ${esc(c.author)}${c.expired ? ' <span class="muted">(lapsed)</span>' : ""}</div>`).join("") : "") +
       `<h2>Fills</h2>${klist(i.fills)}<h2>Plans</h2>${klist(i.plans)}` +
-      (i.refuted_by.length ? `<h2>Refuted by</h2>${klist(i.refuted_by)}` : "") +
+      (i.refuted_by.length ? `<h2>Refuted by</h2>${klist(i.refuted_by)}` + (i.refuted_by.length > 1 ? `<p class="muted">The first shows a contradiction. The others lead to it from this interface: what is refuted follows from it.</p>` : "") : "") +
       `<h2>Required by</h2>${klist(i.required_by)}` +
       (i.source ? `<h2>Declaration</h2><pre>${esc(i.source)}</pre>` : "");
   } else if (id && id.startsWith("p:")) {

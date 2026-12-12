@@ -8,9 +8,9 @@ import unittest
 from pathlib import Path
 
 from support import ProjectCase, chain_ok, offer
-from sources import (FILL, FOLD, IDENTITY, MAX, NEG, NEG_PLAN, NEG_REFUTED, PLAN, REUSE,
+from sources import (DEEP, DEEP_PLAN, DEEP_TO_NEG, FILL, FOLD, IDENTITY, MAX, NEG, NEG_PLAN, NEG_REFUTED, PLAN, REUSE,
                      WITHDRAW, benign, fill_in, pos)
-from rave import shell
+from rave import blueprint, shell
 
 #: `lake comparator` needs the bwrap sandbox. Without it links stay at level
 #: `compiled` and the strong-tier assertions are skipped.
@@ -181,6 +181,30 @@ class Refutation(ProjectCase):
         self.assertNotIn(neg, s["open"])
         self.assertIn("Spec.Pos", s["open"])
         self.assertFalse(s["alarm"])
+        y = [k["id"] for k in bot.contributions()["contributions"] if k["provides"] == "False"][0]
+        self.assertEqual(s["refutations"], {neg: [y]})
+        # A refutation passes back. `Deep` is an interface `Neg` follows from, and a plan
+        # needs it: while nothing says how `Deep` relates to `Neg`, it is open work.
+        d = self.merge("carol", lambda n: {
+            f"Iface/P{n}/Deep.lean": fill_in(DEEP, n), f"Contrib/P{n}.lean": fill_in(DEEP_PLAN, n, D=n)})
+        deep = f"Iface.P{d}.Deep"
+        s = bot.status()
+        self.assertEqual((s["refuted"], s["dead"]), ([neg], [x]))
+        self.assertIn(deep, s["open"])
+        # Then `Deep → Neg` is merged. `Neg` is refuted, so `Deep` is, with no refutation
+        # of its own; the plan that needs it is dead and it is no longer work.
+        z = self.merge("dave", lambda n: {f"Contrib/P{n}.lean": fill_in(DEEP_TO_NEG, n, X=x, D=d)})
+        s = bot.status()
+        self.assertEqual(s["refuted"], [neg, deep])
+        self.assertEqual(s["refutations"], {neg: [y], deep: [y, z]})
+        self.assertEqual(s["dead"], [x, d, z])    # z too, as a plan: it can never solve `Neg`
+        self.assertNotIn(deep, s["open"])
+        self.assertIn("Spec.Pos", s["open"])
+        self.assertFalse(s["alarm"])
+        state = blueprint.state(bot)
+        i = {k["name"]: k for k in state["interfaces"]}
+        self.assertEqual((i[deep]["state"], i[deep]["refuted_by"], i[neg]["refuted_by"]), ("refuted", [y, z], [y]))
+        self.assertIn(f"✗ refuted by P{y} through P{z}", blueprint.markdown(state))
 
 
 class Races(ProjectCase):

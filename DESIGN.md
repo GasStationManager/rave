@@ -87,7 +87,9 @@ a root is solved.
   **witness** for each solved interface: the contribution that first
   established it, whose requirements were all established in earlier rounds.
   Ties within a round go to the lower id.
-- `refuted(I)`: a refutation of I is merged.
+- `refuted(I)`: `⊥` follows from I and the merged contributions. A merged
+  refutation of I is the shortest case; a refutation of something that
+  follows from I is another (§5.2).
 - a plan is **dead** when something it requires is refuted.
 - `open(I)`: I is **needed** and is neither solved nor refuted. A root is
   needed. If I is open, everything a live plan for I requires is needed. The open interfaces are the work list. A root with no
@@ -379,6 +381,29 @@ A refutation is a closed proof of `I → False`. It is tied to its interface by
 its type, so there is no question of whether the certificate is about this
 spec. A vacuous interface (trivially met) is not a defect below the root: it
 has a trivial fill, and the plan over it is still checked.
+
+**A refutation passes back.** If `I → R` is merged and R is refuted, then I
+is refuted: the two compose to `I → False`. A contribution `I → R` has the
+shape of a plan for R that requires I, so nothing new is needed to submit
+one, and R may be an interface the same pull request declares. Read from
+I's side it is a *necessary condition*: something that must be possible if
+I is. That gives a refuter the same move a solver has. Where an interface
+is too large to refute in one piece, state a consequence of it that looks
+false and prove that it follows; anyone can then refute the consequence
+knowing only its file.
+
+In general, I is refuted when `⊥` is established once I is taken as met
+(the fixpoint of §3, started from I). So a step may need other interfaces
+as well, as long as they are solved: with `I, X → R` merged, R refuted and
+X solved, I is refuted; while X is open it is not. The status names the
+contributions that lead from I to `⊥`. The composed term is not built or
+checked as one. Each step is a contribution the gate checked, which is the
+same trust as for a solved interface that no link was run on (§5.5).
+
+The other direction does not hold, and that is where this differs from a
+game tree. Refuting what an interface is solved *from* kills that plan and
+says nothing of the interface: plans are ways found so far, not all the
+ways, and the interface can be solved by another plan or directly.
 
 ### 5.3 Root specification
 
@@ -1051,7 +1076,7 @@ interface is in one of five states:
 | verified | solved by contributions a verification record covers |
 | solved | solved at the compile tier |
 | open | not solved, not refuted, and needed: a root, or required by a live plan for something needed |
-| refuted | a refutation of it is merged |
+| refuted | a refutation of it, or of something that follows from it, is merged (§5.2) |
 | not needed | none of the above: nothing that is needed requires it any more |
 
 The bot writes the document after every change of main, as three files
@@ -1257,11 +1282,24 @@ tests one can read (`tests/test_rank.py`).
 What the numbers are not. The unit is "one interface solved directly",
 the same for a one-line lemma and a hard theorem unless a maintainer says
 otherwise. A sum over a plan's requirements counts a requirement shared by
-two branches twice. There is no disproof number: any interface is refuted
-by one contribution, so nothing about the graph says where a refutation
-is likely, and the order among the requirements of one plan carries no
-information beyond claims. Hardest-first, or likeliest-to-fail-first, is
-a judgement for whoever writes the estimates.
+two branches twice.
+
+**The disproof side.** The graph is an AND/OR graph, and proof number
+search keeps two numbers per node. The second, the disproof number, would
+here be the least work to refute an interface. Its two rules fare
+differently. At a plan the rule holds: one refuted requirement kills the
+plan. At an interface it does not: refuting every plan for it refutes
+nothing (§5.2), so the number cannot be summed over the plans. What does
+carry a refutation to an interface is a necessary condition of it, and
+those are in the graph. So a number can be defined (the least of refuting
+the interface directly and of refuting any one thing that follows from
+it), and is a heuristic like the first: it speaks only of the ways found
+so far. It is not built. With every direct refutation priced the same it
+would order nothing; it needs some record of doubt per interface, such as
+an estimate or the fact that a refuter looked and found nothing. Until
+then the order among the requirements of one plan carries no information
+beyond claims, and where to send a refuter is read off dropped claims
+(§8.5).
 
 **Both ways of working then read one list.** A person or agent choosing
 for itself reads the ranked work list in the state document. A donated
@@ -1431,7 +1469,7 @@ function defined by well-founded recursion, derived from its checked term,
 compiled and run (§12, item 6).
 
 Build-order steps 1 and 2 (§14), on Lean v4.36.0, a toy project with four
-roots (`tests/`, 72 tests, about sixteen minutes; two more are skipped unless
+roots (`tests/`, 73 tests, about sixteen minutes; two more are skipped unless
 asked for):
 
 - The core's checks (§13.3) on 3,000 generated projects and 6,000 generated
@@ -1453,7 +1491,10 @@ asked for):
   and its two runs; an excision that takes the importing fill and the link
   with it; a new fill and a new link. Manifests recorded in the ledger equal
   those read back from main alone.
-- A refuted interface and the plan it kills.
+- A refuted interface and the plan it kills. Then an interface the refuted
+  one follows from, with real Lean files through the gate: open work while
+  nothing relates the two, refuted once the step between them is merged,
+  with the plan that needs it dead and the two contributions named.
 - 24 PRs refused on scope before any build, and 42 refused on what the
   compiled file holds, each with the expected refusal: `sorry`, an axiom,
   `native_decide`, `partial`, `unsafe`, hand-written compiler copies,
@@ -1791,6 +1832,16 @@ Status and link:
   a cycle), and is the term the first statement speaks of;
 - a selection the core accepts under any other policy is acyclic;
 - an unsolved, unrefuted root is on the work list;
+- under the same assumption as the first, a refuted interface cannot be
+  met;
+- a merged `I → ⊥` refutes I, and a refutation passes back through a
+  merged contribution whose other requirements are solved;
+- nothing is refuted unless some merged contribution provides `⊥`;
+- the contributions named for a refutation are merged and are enough for
+  it;
+- the refuted set computed once per request agrees with the definition on
+  every interface, and the status lists exactly the refuted interfaces the
+  project speaks of;
 - after an excision, no remaining contribution imports a removed one;
 - removing what does not build takes every file of each pull request with
   such a file and no file of any other, and beyond those only links and

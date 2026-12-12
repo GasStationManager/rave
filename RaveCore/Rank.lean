@@ -48,8 +48,8 @@ def ifacesIn (roots : List Iface) (cs : List Contribution) : List Iface :=
 
 /-- The live plans for `i`: merged contributions that provide it from
 something else, none of which is refuted. -/
-def livePlans (cs : List Contribution) (i : Iface) : List Contribution :=
-  cs.filter fun c => c.provides == i && !c.requires.isEmpty && live cs c
+def livePlans (cs : List Contribution) (f : Facts) (i : Iface) : List Contribution :=
+  cs.filter fun c => c.provides == i && !c.requires.isEmpty && live f c
 
 def claimsOn (g : Guidance) (i : Iface) : Nat :=
   (g.claims.lookup i).getD 0
@@ -76,30 +76,30 @@ def planCost (n : Numbers) (c : Contribution) : Cost :=
 /-- The number of `i` given the numbers `n` of the others: nothing if it
 is solved, none if it is refuted, else the least of solving it directly
 and of each live plan. -/
-def numberAt (cs : List Contribution) (ws : List Witness) (g : Guidance) (leaves : List Iface)
+def numberAt (cs : List Contribution) (f : Facts) (g : Guidance) (leaves : List Iface)
     (n : Numbers) (i : Iface) : Cost :=
-  if established ws i then some 0
-  else if refuted cs i then none
-  else (livePlans cs i).foldl (fun acc c => Cost.min acc (planCost n c)) (direct g leaves i)
+  if established f.ws i then some 0
+  else if f.isRefuted i then none
+  else (livePlans cs f i).foldl (fun acc c => Cost.min acc (planCost n c)) (direct g leaves i)
 
-def numberLoop (cs : List Contribution) (ws : List Witness) (g : Guidance) (leaves is : List Iface) :
+def numberLoop (cs : List Contribution) (f : Facts) (g : Guidance) (leaves is : List Iface) :
     Nat → Numbers → Numbers
   | 0, n => n
   | fuel + 1, n =>
-    let n' := is.map fun i => (i, numberAt cs ws g leaves n i)
-    if n' == n then n else numberLoop cs ws g leaves is fuel n'
+    let n' := is.map fun i => (i, numberAt cs f g leaves n i)
+    if n' == n then n else numberLoop cs f g leaves is fuel n'
 
 /-- The numbers when `leaves` are the interfaces that can be solved
 directly for one unit. Starting from "none known", each round lets a way of
 solving be one plan deeper; a cheapest way never passes through the same
 interface twice, so as many rounds as there are interfaces are enough. -/
-def numbersWith (cs : List Contribution) (ws : List Witness) (g : Guidance) (leaves is : List Iface) :
+def numbersWith (cs : List Contribution) (f : Facts) (g : Guidance) (leaves is : List Iface) :
     Numbers :=
-  numberLoop cs ws g leaves is (is.length + 1) (is.map fun i => (i, none))
+  numberLoop cs f g leaves is (is.length + 1) (is.map fun i => (i, none))
 
 /-- What `i` waits for among `stuck`: the members its live plans require. -/
-def stuckNext (cs : List Contribution) (stuck : List Iface) (i : Iface) : List Iface :=
-  (addNew [] ((livePlans cs i).flatMap (·.requires))).filter stuck.contains
+def stuckNext (cs : List Contribution) (f : Facts) (stuck : List Iface) (i : Iface) : List Iface :=
+  (addNew [] ((livePlans cs f i).flatMap (·.requires))).filter stuck.contains
 
 def waitLoop (next : Iface → List Iface) : Nat → List Iface → List Iface
   | 0, r => r
@@ -113,20 +113,20 @@ def waitsFor (next : Iface → List Iface) (bound : Nat) (i : Iface) : List Ifac
 
 /-- `i` is on a circle that leads nowhere else: it reaches itself, and
 everything it reaches reaches it. -/
-def closedCircle (cs : List Contribution) (stuck : List Iface) (i : Iface) : Bool :=
-  let next := stuckNext cs stuck
+def closedCircle (cs : List Contribution) (f : Facts) (stuck : List Iface) (i : Iface) : Bool :=
+  let next := stuckNext cs f stuck
   let r := waitsFor next stuck.length i
   r.contains i && r.all fun x => (waitsFor next stuck.length x).contains i
 
-def leavesLoop (cs : List Contribution) (ws : List Witness) (g : Guidance) (is : List Iface) :
+def leavesLoop (cs : List Contribution) (f : Facts) (g : Guidance) (is : List Iface) :
     Nat → List Iface → List Iface
   | 0, leaves => leaves
   | fuel + 1, leaves =>
-    let n := numbersWith cs ws g leaves is
-    let stuck := is.filter fun i => isOpen cs ws i && (numberOf n i).isNone
-    match stuck.filter (closedCircle cs stuck) with
+    let n := numbersWith cs f g leaves is
+    let stuck := is.filter fun i => isOpen f i && (numberOf n i).isNone
+    match stuck.filter (closedCircle cs f stuck) with
     | [] => leaves
-    | more => leavesLoop cs ws g is fuel (leaves ++ more)
+    | more => leavesLoop cs f g is fuel (leaves ++ more)
 
 /-- The interfaces solved directly for one unit, unless an estimate says
 otherwise. First the open ones without a live plan. An interface with a
@@ -135,12 +135,12 @@ waiting for the other, and then no number reaches the interfaces on it.
 Those on a circle that leads nowhere else are taken for leaves too, and
 this is repeated until every open interface has a number. -/
 def leavesOf (roots : List Iface) (cs : List Contribution) (g : Guidance) : List Iface :=
-  let ws := witnesses cs
+  let f := facts cs
   let is := ifacesIn roots cs
-  leavesLoop cs ws g is is.length (is.filter fun i => isOpen cs ws i && (livePlans cs i).isEmpty)
+  leavesLoop cs f g is is.length (is.filter fun i => isOpen f i && (livePlans cs f i).isEmpty)
 
 def numbers (roots : List Iface) (cs : List Contribution) (g : Guidance) : Numbers :=
-  numbersWith cs (witnesses cs) g (leavesOf roots cs g) (ifacesIn roots cs)
+  numbersWith cs (facts cs) g (leavesOf roots cs g) (ifacesIn roots cs)
 
 /-- The work a plan leaves besides `r`. -/
 def restOf (n : Numbers) (c : Contribution) (r : Iface) : Cost :=
@@ -149,26 +149,26 @@ def restOf (n : Numbers) (c : Contribution) (r : Iface) : Cost :=
 /-- The context of `r` given the contexts `k`: nothing for an open root,
 else the least, over the live plans that require it for an open interface,
 of that interface's context and the rest of the plan. -/
-def contextAt (roots : List Iface) (cs : List Contribution) (ws : List Witness) (n k : Numbers)
+def contextAt (roots : List Iface) (cs : List Contribution) (f : Facts) (n k : Numbers)
     (r : Iface) : Cost :=
-  let start : Cost := if roots.contains r && isOpen cs ws r then some 0 else none
+  let start : Cost := if roots.contains r && isOpen f r then some 0 else none
   cs.foldl (fun acc c =>
-    if c.requires.contains r && c.provides != bottom && isOpen cs ws c.provides && live cs c then
+    if c.requires.contains r && c.provides != bottom && isOpen f c.provides && live f c then
       Cost.min acc (Cost.add (numberOf k c.provides) (restOf n c r))
     else acc) start
 
-def contextLoop (roots : List Iface) (cs : List Contribution) (ws : List Witness) (n : Numbers)
+def contextLoop (roots : List Iface) (cs : List Contribution) (f : Facts) (n : Numbers)
     (is : List Iface) : Nat → Numbers → Numbers
   | 0, k => k
   | fuel + 1, k =>
-    let k' := is.map fun r => (r, contextAt roots cs ws n k r)
-    if k' == k then k else contextLoop roots cs ws n is fuel k'
+    let k' := is.map fun r => (r, contextAt roots cs f n k r)
+    if k' == k then k else contextLoop roots cs f n is fuel k'
 
 /-- For each interface, the work besides its own that the cheapest way to
 some root through it takes. -/
 def contexts (roots : List Iface) (cs : List Contribution) (n : Numbers) : Numbers :=
   let is := ifacesIn roots cs
-  contextLoop roots cs (witnesses cs) n is (is.length + 1) (is.map fun i => (i, none))
+  contextLoop roots cs (facts cs) n is (is.length + 1) (is.map fun i => (i, none))
 
 /-- An entry of the ranked work list. -/
 structure Entry where
@@ -185,13 +185,13 @@ structure Entry where
   via : Option Nat
   deriving Repr, BEq
 
-def entryOf (cs : List Contribution) (g : Guidance) (leaves : List Iface) (n k : Numbers)
+def entryOf (cs : List Contribution) (f : Facts) (g : Guidance) (leaves : List Iface) (n k : Numbers)
     (i : Iface) : Entry :=
   let d := direct g leaves i
   let number := numberOf n i
   { iface := i, number, direct := d, score := Cost.add (numberOf k i) d, claims := claimsOn g i
     via := if number.isNone || number == d then none
-           else ((livePlans cs i).find? fun c => planCost n c == number).map (·.id) }
+           else ((livePlans cs f i).find? fun c => planCost n c == number).map (·.id) }
 
 /-- Lower score first, where no score is last; then fewer standing claims. -/
 def before (a b : Entry) : Bool :=
@@ -207,6 +207,6 @@ def rank (roots : List Iface) (cs : List Contribution) (g : Guidance) : List Ent
   let leaves := leavesOf roots cs g
   let n := numbers roots cs g
   let k := contexts roots cs n
-  ((status roots cs).open_.map (entryOf cs g leaves n k)).foldr insertEntry []
+  ((status roots cs).open_.map (entryOf cs (facts cs) g leaves n k)).foldr insertEntry []
 
 end Rave

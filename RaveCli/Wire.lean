@@ -96,6 +96,7 @@ instance : ToJson Refusal where
 
 instance : ToJson Status where
   toJson s := Json.mkObj [("witnesses", toJson s.witnesses), ("refuted", toJson s.refuted),
+    ("refutations", Json.mkObj (s.refutations.map fun (i, used) => (i, toJson used))),
     ("dead", toJson s.dead), ("open", toJson s.open_), ("alarm", s.alarm),
     ("solved_roots", toJson s.solvedRoots)]
 

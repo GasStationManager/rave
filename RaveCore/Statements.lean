@@ -83,6 +83,48 @@ def work_list_open_stmt : Prop :=
   ∀ (roots : List Iface) (cs : List Contribution) (i : Iface), i ∈ (status roots cs).open_ →
     solved cs i = false ∧ refuted cs i = false
 
+/-- If every merged judgment is true and `⊥` cannot be met, a refuted
+interface cannot be met. -/
+def refuted_sound_stmt : Prop :=
+  ∀ (w : World) (cs : List Contribution), (∀ c, c ∈ cs → TrueIn w c) → ¬ w bottom →
+    ∀ i, refuted cs i = true → ¬ w i
+
+/-- A merged contribution of the shape `i → ⊥` refutes `i`. -/
+def refuted_direct_stmt : Prop :=
+  ∀ (cs : List Contribution) (c : Contribution) (i : Iface), c ∈ cs →
+    c.provides = bottom → c.requires = [i] → refuted cs i = true
+
+/-- A refutation passes back through a merged contribution: if what it
+provides is refuted, and all it requires other than `i` is solved, then `i`
+is refuted. So refuting something that follows from an interface refutes
+the interface. -/
+def refuted_back_stmt : Prop :=
+  ∀ (cs : List Contribution) (c : Contribution) (i : Iface), c ∈ cs →
+    (∀ r, r ∈ c.requires → r = i ∨ solved cs r = true) →
+    refuted cs c.provides = true → refuted cs i = true
+
+/-- Nothing is refuted without a merged contribution that provides `⊥`. -/
+def refuted_needs_bottom_stmt : Prop :=
+  ∀ (cs : List Contribution) (i : Iface), i ≠ bottom → refuted cs i = true →
+    ∃ c, c ∈ cs ∧ c.provides = bottom
+
+/-- The contributions named for a refutation are merged, and are enough
+for it: with only them, the interface is still refuted. -/
+def refutation_enough_stmt : Prop :=
+  ∀ (cs : List Contribution) (i : Iface), refuted cs i = true →
+    (∀ k, k ∈ refutation cs i → ∃ c, c ∈ cs ∧ c.id = k) ∧
+    refuted (cs.filter fun c => (refutation cs i).contains c.id) i = true
+
+/-- The facts computed once say of every interface what `refuted` says. -/
+def facts_refuted_stmt : Prop :=
+  ∀ (cs : List Contribution) (i : Iface), (facts cs).isRefuted i = refuted cs i
+
+/-- The status lists the refuted interfaces among those the roots and the
+contributions speak of. -/
+def status_refuted_stmt : Prop :=
+  ∀ (roots : List Iface) (cs : List Contribution) (i : Iface),
+    i ∈ (status roots cs).refuted ↔ (i ∈ ifacesIn roots cs ∧ refuted cs i = true)
+
 /-- The ranked work list is the work list in another order. Estimates and
 claims move entries and never add or drop one. -/
 def rank_same_list_stmt : Prop :=
@@ -108,7 +150,7 @@ solving the interface directly and of each live plan, at these numbers. -/
 def numbers_fixpoint_stmt : Prop :=
   ∀ (roots : List Iface) (cs : List Contribution) (g : Guidance) (i : Iface), i ∈ ifacesIn roots cs →
     numberOf (numbers roots cs g) i =
-      numberAt cs (witnesses cs) g (leavesOf roots cs g) (numbers roots cs g) i
+      numberAt cs (facts cs) g (leavesOf roots cs g) (numbers roots cs g) i
 
 /-- An entry whose direct work is priced has a score: some way to a root
 passes through it, at a finite amount of work. -/

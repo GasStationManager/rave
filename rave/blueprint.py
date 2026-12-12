@@ -132,7 +132,10 @@ def state(bot, repository: str | None = None, pulls: list[dict] | None = None,
             "solved_by": solved.get(name), "verified_by": verified.get(name),
             "fills": [k["id"] for k in gives if not k["requires"]],
             "plans": [k["id"] for k in gives if k["requires"]],
-            "refuted_by": [k["id"] for k in cs if k["provides"] == BOTTOM and k["requires"] == [name]],
+            # The contributions that lead from it to a contradiction: the one that
+            # shows the contradiction first. More than one when what is refuted is
+            # something that follows from this interface.
+            "refuted_by": at["compiled"]["refutations"].get(name, []),
             "required_by": [k["id"] for k in cs if name in k["requires"] and k["provides"] != BOTTOM],
             "claims": [],
         })
@@ -245,6 +248,13 @@ def _claims(s: dict, i: dict) -> str:
                      for c in i["claims"])
 
 
+def _refuted(s: dict, i: dict) -> str:
+    by = i["refuted_by"]
+    if not by:
+        return ""
+    return f" by {_pr(s, by[0])}" + (" through " + ", ".join(_pr(s, n) for n in by[1:]) if by[1:] else "")
+
+
 def _cell(text: str) -> str:
     return text.replace("|", "\\|").replace("\n", " ")
 
@@ -345,7 +355,7 @@ def markdown(s: dict) -> str:
     out += ["## Roots", "", "| root | state | how |", "|---|---|---|"]
     links = {l["root"]: l for l in s["links"]}
     for r in roots:
-        how = f"by {_pr(s, r['solved_by'])}" if r["solved_by"] else ""
+        how = f"by {_pr(s, r['solved_by'])}" if r["solved_by"] else _refuted(s, r).strip() if r["state"] == "refuted" else ""
         if r["name"] in links:
             l = links[r["name"]]
             how += f", linked as R{l['revision']}" + (" and judged" if l["verified"] else "")
@@ -355,7 +365,7 @@ def markdown(s: dict) -> str:
     if rest:
         out += ["", "## Interfaces", "", "| interface | state | solved by | plans | required by |", "|---|---|---|---|---|"]
         for i in rest:
-            out.append(f"| {_name(s, i)} | {' '.join(SHOWN[i['state']])} | "
+            out.append(f"| {_name(s, i)} | {' '.join(SHOWN[i['state']])}{_refuted(s, i) if i['state'] == 'refuted' else ''} | "
                        f"{_pr(s, i['solved_by']) if i['solved_by'] else ''} | "
                        f"{', '.join(_pr(s, n) for n in i['plans'])} | "
                        f"{', '.join(_pr(s, n) for n in i['required_by'])} |")
