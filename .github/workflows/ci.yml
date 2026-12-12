@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read   # the action reads claims off the open pull requests
 
 concurrency:
   group: ci-${{ github.ref }}

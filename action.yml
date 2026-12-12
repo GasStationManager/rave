@@ -109,7 +109,10 @@ runs:
       run: |
         gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" \
           --jq '.[] | {number, draft, title, body, user: .user.login, updated_at} | tojson' \
-          > "$RUNNER_TEMP/rave-pulls.jsonl" || rm -f "$RUNNER_TEMP/rave-pulls.jsonl"
+          > "$RUNNER_TEMP/rave-pulls.jsonl" || {
+            rm -f "$RUNNER_TEMP/rave-pulls.jsonl"
+            echo "::warning::rave: the open pull requests could not be read (the token needs pull-requests: read); the state will say that claims were not read"
+          }
 
     - name: Run
       id: run
