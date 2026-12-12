@@ -51,6 +51,26 @@ def genCase : G Case := do
   let world ← subsetOf ifaces 2
   return { ifaces, roots, cs, world }
 
+/-- A project with more plans than fills, and plans of several
+requirements: what the ranking is about. -/
+def genPlanCase : G Case := do
+  let ifaces := (List.range (3 + (← below 7))).map fun k => s!"I{k}"
+  let cs ← (List.range (← below 13)).mapM fun k => do
+    let id := k + 1
+    if ← oneIn 12 then
+      return { id, provides := bottom, requires := [← pickFrom ifaces], imports := [], verified := false }
+    let n ← pickFrom [0, 1, 1, 2, 2, 3]
+    let requires ← (List.range n).mapM fun _ => pickFrom ifaces
+    return ({ id, provides := ← pickFrom ifaces, requires, imports := [], verified := false } : Contribution)
+  return { ifaces, roots := ifaces.take (1 + (← below 2)), cs, world := [] }
+
+def genGuidance (c : Case) : G Guidance := do
+  let estimated ← subsetOf c.ifaces 4
+  let estimates ← estimated.mapM fun i => do return (i, 1 + (← below 5))
+  let claimed ← subsetOf c.ifaces 3
+  let claims ← claimed.mapM fun i => do return (i, 1 + (← below 2))
+  return { estimates, claims, penalty := ← below 4 }
+
 def genSelection (c : Case) : G Selection :=
   c.ifaces.filterMapM fun i => do
     let providers := (c.cs.filter (·.provides == i)).map (·.id)
@@ -212,11 +232,13 @@ def Report.check (r : Report) (name : String) (seed : Nat) (ok : Bool) : Report 
   if ok then r else { r with failures := r.failures ++ [s!"{name} seed={seed}"] }
 
 def caseRound (seed : Nat) (r : Report) : Report := Id.run do
-  let ((c, sel, extra), _) := (do
+  let ((c, sel, extra, planned, pg), _) := (do
       let c ← genCase
       let sel ← genSelection c
       let extra ← genContribution c.ifaces (c.cs.length + 1)
-      return (c, sel, extra)).run seed
+      let planned ← genPlanCase
+      let pg ← genGuidance planned
+      return (c, sel, extra, planned, pg)).run seed
   let mut r := r
   let honest := c.cs.filter (Checks.trueIn c.world)
   r := r.check "sound" seed (Checks.soundIn c.world honest)
@@ -238,6 +260,32 @@ def caseRound (seed : Nat) (r : Report) : Report := Id.run do
       (solved c.cs i && (link c.cs (firstMerged c) i).isNone)
   r := r.check "work_list" seed (Checks.workList c.roots c.cs)
   r := r.count "work list not empty" !(status c.roots c.cs).open_.isEmpty
+  r := r.count "work list: a plan that requires what it provides"
+    (c.cs.any fun k => k.provides != bottom && k.requires.contains k.provides)
+  -- The ranking, with and without estimates and claims, on this project
+  -- and on one with more plans.
+  for (c, g) in [(c, pg), (planned, pg), (planned, { pg with estimates := [] }), (planned, {})] do
+    r := r.check "rank_list" seed (Checks.rankList c.roots c.cs g)
+    r := r.check "numbers_sound" seed (Checks.numbersSound c.roots c.cs g)
+    r := r.check "rank_scored" seed (Checks.rankScored c.roots c.cs g)
+    r := r.check "claims_raise" seed (Checks.claimsRaise c.roots c.cs g)
+    for i in c.ifaces do
+      r := r.check "circular_plan_inert" seed (Checks.circularInert c.roots c.cs g i [])
+      r := r.check "circular_plan_inert" seed (Checks.circularInert c.roots c.cs g i extra.requires)
+  r := r.check "work_list" seed (Checks.workList planned.roots planned.cs)
+  let ranked := rank planned.roots planned.cs pg
+  let plain := rank planned.roots planned.cs {}
+  r := r.count "rank: a number comes from a plan" (plain.any (·.via.isSome))
+  r := r.count "rank: an entry is not priced (it has a plan that leads somewhere)" (plain.any (·.direct.isNone))
+  r := r.count "rank: estimates or claims change the order" (ranked.map (·.iface) != plain.map (·.iface))
+  let circled := (ifacesIn planned.roots planned.cs).filter fun i => isOpen planned.cs (witnesses planned.cs) i &&
+    !(livePlans planned.cs i).isEmpty && (leavesOf planned.roots planned.cs {}).contains i
+  r := r.count "rank: an interface whose plans all go in a circle" !circled.isEmpty
+  r := r.count "rank: an interface that waits for a circle and is no leaf"
+    ((ifacesIn planned.roots planned.cs).any fun i => isOpen planned.cs (witnesses planned.cs) i && !circled.contains i &&
+      (livePlans planned.cs i).any fun k => k.requires.any circled.contains)
+  r := r.count "rank: a plan with more than one open requirement"
+    (plain.any fun e => match e.number with | some k => k > 1 | none => false)
   for k in c.cs do
     r := r.check "excise_closed" seed (Checks.exciseClosed c.cs k.id)
     r := r.count "excise: cascade" ((exciseSet c.cs k.id).length > 1)

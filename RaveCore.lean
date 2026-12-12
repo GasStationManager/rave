@@ -1,5 +1,6 @@
 import RaveCore.Model
 import RaveCore.Status
+import RaveCore.Rank
 import RaveCore.Link
 import RaveCore.Gate
 import RaveCore.Defaults

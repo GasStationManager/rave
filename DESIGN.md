@@ -1078,11 +1078,12 @@ comment on a pull request links to it. Run on the test repository of
 and the same job put the three files on the branch, with that interface
 on the work list.
 
-A sound plan with a circular or needlessly strong requirement can sit
-unrefuted indefinitely, and its requirements stay on the work list. If such
-plans crowd it, the first remedy is to rank the list (§8.4), which keeps
-competing decompositions possible. Review as a merge condition comes after
-that, if at all.
+A sound plan with a needlessly strong requirement can sit unrefuted
+indefinitely, and its requirements stay on the work list. The list is
+ranked (§8.4), which keeps competing decompositions possible and puts such
+a plan's requirements after those of a cheaper one. A plan that requires
+what it provides puts nothing on the list. Review as a merge condition
+comes after that, if at all.
 
 ### 8.2 Claims
 
@@ -1176,35 +1177,101 @@ because alternatives are useful at link time. A project can turn this off.
 
 ### 8.4 Ranking, guidance and a pool of workers
 
-Not built; this is the plan the state document is the first step of.
+The ranking is built, in the core (`RaveCore/Rank.lean`); the worker's
+loop and the maintainer's orchestrator are not.
 
 The project is an and-or graph: an interface is solved by any one fill or
-plan for it, a plan needs all it requires. That is the structure
-proof-number search works on. Each open interface gets a proof number, an
-estimate of the work left to solve it: 1 (or the maintainer's estimate)
-if it has no live plan, otherwise the least over its live plans of the sum
-over what the plan requires, and over filling it directly. The work list
-is ranked by walking down from each open root along the least numbers:
-the entries reached first are those whose solution brings a root closest.
+plan for it, and a plan needs all it requires. That is the structure
+proof-number search works on, and the ranking is its numbers.
 
-Parallel workers are spread by the same numbers. A claim (§8.2) adds to
-the number of the interface claimed, so the path through it looks more
-expensive to the next worker, who is led to a sibling or to another plan;
-when the claim lapses or its pull request is refused the number falls
-back. Claims are advisory, so the addition is a finite penalty, not an
-exclusion: a second worker joins a claimed interface when everything else
-is worse by more than the penalty.
+**Numbers.** Each interface has a number, an estimate of the work left to
+solve it, counted in interfaces still to be solved directly. A solved
+interface has 0 and a refuted one has none. An open interface with no live
+plan is a leaf: 1, or the maintainers' estimate for it. An open interface
+with live plans has the least, over those plans, of the sum of the numbers
+of what the plan requires; solving it directly is not priced, unless the
+maintainers give an estimate for it, which then competes with the plans.
+So where someone has published a plan, the work is the plan's leaves, as
+in the search: an expanded node is worked on through its children.
 
-Both ways of working then read one list. A person or agent choosing for
-itself reads the ranked work list in the state document. A donated worker
-runs a loop with its own agent and its own keys (read the state, take the
-first entry it can, claim it, work, run the gate locally, open the pull
-request), so nothing of a donor's is handed to the maintainer. What is
-left for a maintainer's orchestrator is judgement: writing plans for
-interfaces nobody fills directly, estimates and priorities (a file on main
-only maintainers change, which moves the ranking and never the gate),
-and noticing an interface with many refused attempts, to plan it again or
-have it tested for a refutation.
+**Order.** An entry of the work list is an open interface to solve
+directly. Its score is the least total work to some root over the ways
+that solve this interface directly: its own direct work, plus the rest of
+each plan on the way up, the cheaper way at each choice. The list is
+ordered by score, so the entries that bring some root closest come first,
+and an entry on a dearer alternative plan comes after those on the cheaper
+one. Entries whose direct work is not priced (an interface with a plan
+that leads somewhere) come last: they are ranked through their plans.
+Equal scores keep the order of the unranked list.
+
+**Parallel workers.** Each standing claim on an interface (§8.2) adds a
+penalty to its direct work, by default 1 (`claim_penalty` under
+`[coordination]`). This is the virtual number of parallel proof-number
+search: the way through a claimed interface looks dearer to the next
+worker, who is led to another plan or another root when one is within the
+penalty. Among the requirements of one plan the scores are equal, since
+all of them have to be solved, and the unclaimed come first. A claim is a
+price and not a lock: when everything else is dearer by more than the
+penalty, a second worker joins. When the claim lapses, or its pull
+request is merged or closed, the number falls back.
+
+**Circles.** Plans can wait for each other. Two rules keep that from
+distorting the list, since a plan is accepted on its type alone and anyone
+can publish one:
+
+- A plan that requires what it provides is no plan, for the work list and
+  for the ranking: it can only be applied once its interface is solved
+  some other way. What else it requires is not put on the work list, and
+  no number changes.
+- Plans in a longer circle (X from Y, Y from X) leave the interfaces on it
+  without a number through any plan. Those on a circle that leads nowhere
+  else are taken for leaves, and this is repeated until every open
+  interface has a number. An interface that only waits for such a circle
+  is still ranked through its plan.
+
+A plan that is sound but asks for far more than needed still raises its
+interface's number, as a real plan with many requirements would. The
+remedy is the maintainers': an estimate on the interface, which prices
+solving it directly, or a refutation of what the plan requires.
+
+**Estimates.** A table `[estimates]` in `rave.toml` gives, per interface,
+the work to solve it directly, in the same unit (a positive whole number).
+`rave.toml` is on main and only maintainers change it. Estimates and
+claims move the ranking and nothing else: the gate, the status and links
+do not read them, and the ranked list is always the work list in another
+order.
+
+**In the state.** `work` in `state.json` is in ranked order; each
+interface has `number`, and on the work list `rank`, `direct`, `score` and
+`via` (the plan its number comes through). The page lists the work in
+that order with each score.
+
+Checked on generated projects (§13.3): the ranked list is the work list
+reordered and is in order; a solved interface has 0, an open unrefuted one
+a finite positive number, and each number is the least of its direct work
+and its live plans at those numbers; an entry with priced direct work has
+a score; claims only raise numbers; a plan that requires what it provides
+changes neither the work list nor any number. The cases above are also
+tests one can read (`tests/test_rank.py`).
+
+What the numbers are not. The unit is "one interface solved directly",
+the same for a one-line lemma and a hard theorem unless a maintainer says
+otherwise. A sum over a plan's requirements counts a requirement shared by
+two branches twice. There is no disproof number: any interface is refuted
+by one contribution, so nothing about the graph says where a refutation
+is likely, and the order among the requirements of one plan carries no
+information beyond claims. Hardest-first, or likeliest-to-fail-first, is
+a judgement for whoever writes the estimates.
+
+**Both ways of working then read one list.** A person or agent choosing
+for itself reads the ranked work list in the state document. A donated
+worker runs a loop with its own agent and its own keys: read the state,
+take the first entry it can, claim it, write the term, run the gate
+locally, send (the four commands of §8.3). Nothing of a donor's is handed
+to the maintainer. What is left for a maintainer's orchestrator is
+judgement: writing plans for interfaces nobody fills directly, estimates,
+and noticing an interface with many refused attempts or lapsed claims, to
+plan it again or have it tested for a refutation. Neither is built.
 
 ## 9. Ledger: credit and audit
 
@@ -1289,7 +1356,7 @@ function defined by well-founded recursion, derived from its checked term,
 compiled and run (§12, item 6).
 
 Build-order steps 1 and 2 (§14), on Lean v4.36.0, a toy project with four
-roots (`tests/`, 62 tests, about fifteen minutes; two more are skipped unless
+roots (`tests/`, 68 tests, about fifteen minutes; two more are skipped unless
 asked for):
 
 - The core's checks (§13.3) on 3,000 generated projects and 6,000 generated
@@ -1428,6 +1495,13 @@ asked for):
   same but for the claims; the ledger entries written once, and only by
   the run that publishes. The page was looked at in a browser, light and
   dark; no test opens it.
+- The ranking (`tests/test_rank.py`, §8.4), on projects small enough to
+  read: the nearest root first; a claim sending the next worker to another
+  requirement, and to another root only when the penalty outweighs the
+  difference; the cheaper of two plans; estimates; plans in a circle, an
+  interface that waits for a circle, and a plan that requires what it
+  provides; a refuted requirement and a solved one. Its properties are in
+  the core's self-check.
 - The contributor's commands (`tests/test_contribute.py`, §8.3), in a
   clone whose remote is the test project and with a stand-in for the
   hosting service's command: the work list, computed in the clone and
@@ -1636,6 +1710,24 @@ Status and link:
   such a file and no file of any other, and beyond those only links and
   records.
 
+Ranking (§8.4):
+
+- the ranked work list is the work list in another order, and is in order;
+- a solved interface has number 0, and one neither solved nor refuted a
+  finite positive number;
+- each number is the least of the interface's direct work and of each of
+  its live plans, at those numbers;
+- an entry whose direct work is priced has a score;
+- claims only raise numbers;
+- a plan that requires what it provides changes neither the work list nor
+  any number, whatever else it requires.
+
+The last was false of the first two versions of the ranking, and
+generated projects showed it: taking every interface without a number for
+a leaf also made leaves of those that only waited for a circle, and
+taking those on any circle did the same when the plan required an
+ancestor as well.
+
 Gate decision:
 
 - an accepted PR changes no existing file and no protected path;
@@ -1730,11 +1822,11 @@ the Lean kernel and compiler, the strong-tier tools, GitHub.
 3. **The bot as a CI job** (§6.7). Built, and run on real pull requests
    of a test repository. Open: forks, dependencies, and a main that does
    not build (§12, item 14).
-4. **The state of the project, published** (§8.1), with claims (§8.2)
-   and the contributor's commands (§8.3). Built. Then, in order: the
-   ranking of §8.4 in the core; the worker loop; the maintainer's
-   orchestrator. Contributions from hole-style files, with `vibe` as the
-   first client, when a party needs them.
+4. **The state of the project, published** (§8.1), with claims (§8.2),
+   the contributor's commands (§8.3) and the ranking (§8.4). Built. Then,
+   in order: the worker loop; the maintainer's orchestrator. Contributions
+   from hole-style files, with `vibe` as the first client, when a party
+   needs them.
 5. **Orchestrator adapter**: an open interface as the root goal of a private
    swarm.
 6. **Pilot**: a small verified library, three parties on different harnesses

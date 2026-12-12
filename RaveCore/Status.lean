@@ -63,11 +63,17 @@ def dead (cs : List Contribution) (c : Contribution) : Bool :=
 def isOpen (cs : List Contribution) (ws : List Witness) (i : Iface) : Bool :=
   !established ws i && !refuted cs i
 
+/-- A plan that can still lead to what it provides: nothing it requires is
+refuted, and it does not require what it provides. One that does can be
+applied only once that is solved some other way. -/
+def live (cs : List Contribution) (c : Contribution) : Bool :=
+  !dead cs c && !c.requires.contains c.provides
+
 /-- If an interface is needed and open, everything a live plan for it
 requires is needed. -/
 def neededStep (cs : List Contribution) (ws : List Witness) (needed : List Iface) : List Iface :=
   let plans := cs.filter fun c =>
-    needed.contains c.provides && isOpen cs ws c.provides && !dead cs c
+    needed.contains c.provides && isOpen cs ws c.provides && live cs c
   addNew needed (plans.flatMap (·.requires))
 
 def neededLoop (cs : List Contribution) (ws : List Witness) : Nat → List Iface → List Iface

@@ -1,4 +1,5 @@
 import RaveCore.Status
+import RaveCore.Rank
 import RaveCore.Link
 import RaveCore.Gate
 
@@ -81,6 +82,54 @@ def root_on_work_list_stmt : Prop :=
 def work_list_open_stmt : Prop :=
   ∀ (roots : List Iface) (cs : List Contribution) (i : Iface), i ∈ (status roots cs).open_ →
     solved cs i = false ∧ refuted cs i = false
+
+/-- The ranked work list is the work list in another order. Estimates and
+claims move entries and never add or drop one. -/
+def rank_same_list_stmt : Prop :=
+  ∀ (roots : List Iface) (cs : List Contribution) (g : Guidance),
+    ((rank roots cs g).map (·.iface)).Perm (status roots cs).open_
+
+/-- The ranked list is in order: each entry is before the next. -/
+def rank_ordered_stmt : Prop :=
+  ∀ (roots : List Iface) (cs : List Contribution) (g : Guidance) (k : Nat) (a b : Entry),
+    (rank roots cs g)[k]? = some a → (rank roots cs g)[k + 1]? = some b → before a b = true
+
+/-- A solved interface has no work left. One neither solved nor refuted
+has a finite, positive number: whatever plans are merged, it can still be
+solved directly or through a plan that leads somewhere. -/
+def numbers_of_open_stmt : Prop :=
+  ∀ (roots : List Iface) (cs : List Contribution) (g : Guidance) (i : Iface), i ∈ ifacesIn roots cs →
+    (solved cs i = true → numberOf (numbers roots cs g) i = some 0) ∧
+    (solved cs i = false → refuted cs i = false →
+      ∃ k, 1 ≤ k ∧ numberOf (numbers roots cs g) i = some k)
+
+/-- The numbers are what they are defined from: each is the least of
+solving the interface directly and of each live plan, at these numbers. -/
+def numbers_fixpoint_stmt : Prop :=
+  ∀ (roots : List Iface) (cs : List Contribution) (g : Guidance) (i : Iface), i ∈ ifacesIn roots cs →
+    numberOf (numbers roots cs g) i =
+      numberAt cs (witnesses cs) g (leavesOf roots cs g) (numbers roots cs g) i
+
+/-- An entry whose direct work is priced has a score: some way to a root
+passes through it, at a finite amount of work. -/
+def rank_scored_stmt : Prop :=
+  ∀ (roots : List Iface) (cs : List Contribution) (g : Guidance) (e : Entry), e ∈ rank roots cs g →
+    e.direct.isSome = true → e.score.isSome = true
+
+/-- Claims only raise numbers. -/
+def claims_raise_stmt : Prop :=
+  ∀ (roots : List Iface) (cs : List Contribution) (g : Guidance) (i : Iface),
+    Cost.le (numberOf (numbers roots cs { g with claims := [] }) i) (numberOf (numbers roots cs g) i) = true
+
+/-- A plan that requires what it provides puts nothing on the work list and
+changes no number, whatever else it requires. So it is no way to fill the
+list or to push an interface down it. -/
+def circular_plan_inert_stmt : Prop :=
+  ∀ (roots : List Iface) (cs : List Contribution) (g : Guidance) (c : Contribution),
+    c.provides ≠ bottom → c.provides ∈ c.requires →
+    (status roots (cs ++ [c])).open_ = (status roots cs).open_ ∧
+    ∀ i, i ∈ ifacesIn roots cs →
+      numberOf (numbers roots (cs ++ [c]) g) i = numberOf (numbers roots cs g) i
 
 /-- Removing the pull requests whose files did not build takes every file
 of each such pull request, no file of another, and outside the contributed

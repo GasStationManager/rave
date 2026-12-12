@@ -113,6 +113,12 @@ and a `term` that takes them as arguments. `claim` and `send` use the `gh`
 command to open the pull request and to mark it ready. The clone's branches
 and index are left alone (DESIGN §8.3).
 
+The work list is in the order to take it: what brings some root closest
+comes first, and an interface someone has claimed counts as more work, so
+that the next to come looks elsewhere first. Maintainers can say how much
+work an interface is in `rave.toml` (`[estimates]`, `"Spec.Report" = 5`).
+None of this is read by the gate (DESIGN §8.4).
+
 A project that requires other packages (Mathlib) needs them prepared once,
 for the manifest on main, in a tree where no contributed code is built: for
 Mathlib, `lake update` in a directory holding the project's `lakefile.toml`,

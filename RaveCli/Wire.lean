@@ -131,6 +131,19 @@ def handle (j : Json) : Except String Json := do
   | "status" =>
     let cs := atLevel (← levelOf j) (← field j "contributions")
     return toJson (status (← field j "roots") cs)
+  | "rank" =>
+    -- The work list in the order to take it, and a number per interface.
+    let cs := atLevel (← levelOf j) (← field j "contributions")
+    let roots : List Iface ← field j "roots"
+    let g : Guidance := { estimates := ← fieldD j "estimates" [], claims := ← fieldD j "claims" [],
+                          penalty := ← fieldD j "penalty" 1 }
+    let cost : Cost → Json := fun c => match c with | some k => toJson k | none => .null
+    return Json.mkObj [
+      ("entries", toJson ((rank roots cs g).map fun e => Json.mkObj [
+        ("iface", e.iface), ("number", cost e.number), ("direct", cost e.direct), ("score", cost e.score),
+        ("claims", e.claims), ("via", match e.via with | some k => toJson k | none => .null)])),
+      ("numbers", Json.mkObj ((numbers roots cs g).map fun (i, c) => (i, cost c))),
+      ("leaves", toJson (leavesOf roots cs g))]
   | "link" =>
     let cs := atLevel (← levelOf j) (← field j "contributions")
     let root : Iface ← field j "root"

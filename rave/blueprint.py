@@ -14,12 +14,15 @@ from pathlib import Path
 from . import shell
 from .shell import Hub, ShellError, core
 
-SCHEMA = 1
+SCHEMA = 2
 BOTTOM = "False"
 #: The files a published state consists of.
 FILES = ("state.json", "README.md", "index.html")
 #: Past this many nodes the diagram in `README.md` shows only what is needed.
 DIAGRAM_NODES = 150
+#: What a standing claim adds to the work of the interface it is on, in the
+#: ranking, unless the project says otherwise (`claim_penalty`).
+CLAIM_PENALTY = 1
 #: How long a claim stands with nothing happening on its pull request,
 #: unless the project says otherwise (`claim_ttl_hours` under `[coordination]`).
 CLAIM_TTL_HOURS = 72
@@ -131,15 +134,36 @@ def state(bot, repository: str | None = None, pulls: list[dict] | None = None,
             "required_by": [k["id"] for k in cs if name in k["requires"] and k["provides"] != BOTTOM],
             "claims": [],
         })
-    said = bot.hub.config(main).get("coordination")
-    ttl = said.get("claim_ttl_hours") if isinstance(said, dict) else None
+    cfg = bot.hub.config(main)
+    said = cfg.get("coordination") if isinstance(cfg.get("coordination"), dict) else {}
+    ttl = said.get("claim_ttl_hours")
     if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl <= 0:
         ttl = CLAIM_TTL_HOURS
+    penalty = said.get("claim_penalty")
+    if isinstance(penalty, bool) or not isinstance(penalty, int) or penalty < 0:
+        penalty = CLAIM_PENALTY
+    # A maintainer's estimates of the work to solve an interface directly.
+    given = cfg.get("estimates") if isinstance(cfg.get("estimates"), dict) else {}
+    estimates = {n: e for n, e in given.items()
+                 if n in names and isinstance(e, int) and not isinstance(e, bool) and e >= 1}
     merged = {k["id"] for k in cs} | set(c["broken"]["removed"])
     claimed = None if pulls is None else claims(pulls, names, time.time() if now is None else now, ttl, merged)
     for cl in claimed or []:
         next(i for i in interfaces if i["name"] == cl["interface"])["claims"].append(
             {k: v for k, v in cl.items() if k != "interface"})
+
+    # The order to take the work in (the core's ranking): standing claims
+    # and estimates move it, and nothing else reads them.
+    standing = {i["name"]: sum(1 for cl in i["claims"] if not cl["expired"]) for i in interfaces}
+    ranked = core({"op": "rank", "roots": c["roots"], "contributions": cs, "level": "compiled",
+                   "estimates": sorted(estimates.items()), "penalty": penalty,
+                   "claims": sorted((n, k) for n, k in standing.items() if k)})
+    entries = {e["iface"]: (at_, e) for at_, e in enumerate(ranked["entries"], 1)}
+    for i in interfaces:
+        at_, e = entries.get(i["name"], (None, {}))
+        i.update(number=ranked["numbers"].get(i["name"]), rank=at_, direct=e.get("direct"),
+                 score=e.get("score"), via=e.get("via"))
+    work = [e["iface"] for e in ranked["entries"]]
 
     contributions = [{
         "id": k["id"], "author": bot.author_of(k["id"]),
@@ -159,7 +183,7 @@ def state(bot, repository: str | None = None, pulls: list[dict] | None = None,
     return {
         "schema": SCHEMA, "repository": repository, "main": main, "roots": c["roots"],
         "interfaces": interfaces, "contributions": contributions, "work": work,
-        "claims": claimed, "claim_ttl_hours": ttl,
+        "claims": claimed, "claim_ttl_hours": ttl, "claim_penalty": penalty, "estimates": estimates,
         "links": sorted(links, key=lambda l: l["revision"]),
         "broken": {"prs": c["broken"]["removed"], "modules": c["broken"]["modules"]},
         "unreadable": c["refused"], "alarm": at["compiled"]["alarm"],
@@ -256,12 +280,19 @@ def markdown(s: dict) -> str:
         out += ["Each of these is needed for a root and has no solution yet. A solution is a pull request "
                 "adding `Contrib/P<n>.lean` with a term of the interface's type, either directly or from "
                 "new, smaller interfaces it declares.", "",
-                "| interface | what it asks for | needed by | plans so far | claimed by |", "|---|---|---|---|---|"]
+                "The list is in the order to take it. *To a root* is the least work left, in interfaces "
+                "still to solve, on a way to a root that solves this one directly; a standing claim counts "
+                f"as {s['claim_penalty']} more, so that the next to come looks elsewhere first. An entry "
+                "without a number has a plan that leads somewhere: it is ranked through what the plan needs.", "",
+                "| | interface | what it asks for | to a root | needed by | plans so far | claimed by |",
+                "|---|---|---|---|---|---|---|"]
         for name in s["work"]:
             i = by_name[name]
             need = "a root" if i["root"] else ", ".join(_pr(s, n) for n in i["required_by"] if not by_id[n]["dead"])
             plans = ", ".join(_pr(s, n) + (" (dead)" if by_id[n]["dead"] else "") for n in i["plans"]) or "none"
-            out.append(f"| {_name(s, i)} | {_cell(i['doc']) or '(no comment)'} | {need} | {plans} | {_claims(s, i)} |")
+            score = "" if i["score"] is None else str(i["score"])
+            out.append(f"| {i['rank']} | {_name(s, i)} | {_cell(i['doc']) or '(no comment)'} | {score} | {need} "
+                       f"| {plans} | {_claims(s, i)} |")
         out += ["", "**To work on one**, say so first: open a draft pull request whose description has the line "
                 "`Claims: <interface>`. Its number `n` is the one your contribution will have, so your file is "
                 "`Contrib/P<n>.lean`. Push it, mark the pull request ready for review, and the gate decides. "

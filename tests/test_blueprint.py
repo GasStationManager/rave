@@ -58,7 +58,12 @@ class Blueprint(unittest.TestCase):
         self.assertEqual({n: x["state"] for n, x in i.items()}, {
             "Spec.PayAll": "solved", "Spec.MaxSpec": "open", "Spec.Pos": "open", "Spec.Report": "open",
             w: "solved", neg: "refuted", seed: "open"})
-        self.assertEqual(s["work"], ["Spec.MaxSpec", "Spec.Pos", "Spec.Report", seed])
+        # The work list in the order to take it: what can be solved directly first,
+        # and a root that has a plan after what the plan needs.
+        self.assertEqual(s["work"], ["Spec.MaxSpec", "Spec.Report", seed, "Spec.Pos"])
+        self.assertEqual([(i[n]["rank"], i[n]["number"], i[n]["direct"], i[n]["score"], i[n]["via"]) for n in s["work"]],
+                         [(1, 1, 1, 1, None), (2, 1, 1, 1, None), (3, 1, 1, 1, None), (4, 1, None, None, self.seed)])
+        self.assertEqual((i["Spec.PayAll"]["number"], i["Spec.PayAll"]["rank"], i[neg]["number"]), (0, None, None))
         self.assertEqual([x["name"] for x in s["interfaces"] if x["root"]], s["roots"])
         # Who gives what, and who needs it.
         self.assertEqual((i["Spec.PayAll"]["solved_by"], i["Spec.PayAll"]["plans"]), (self.plan, [self.plan]))
@@ -177,13 +182,19 @@ class Blueprint(unittest.TestCase):
                          [(102, False), (103, True), (105, False)])
         self.assertNotIn("interface", i["Spec.Report"]["claims"][0])
         self.assertEqual(s["claim_ttl_hours"], 72)
-        # A claim changes nothing but what is shown: the same work list, the same states.
+        # A claim changes what is shown and the order of the work list, and nothing else:
+        # what stands claimed counts as more work, so the unclaimed comes first.
         bare = blueprint.state(bot, "someone/project")
         self.assertIsNone(bare["claims"])
-        self.assertEqual(s["work"], bare["work"])
-        self.assertEqual({k: v for k, v in s.items() if k not in ("claims", "interfaces")},
-                         {k: v for k, v in bare.items() if k not in ("claims", "interfaces")})
-        self.assertEqual([{**x, "claims": []} for x in s["interfaces"]], bare["interfaces"])
+        self.assertEqual(bare["work"], ["Spec.MaxSpec", "Spec.Report"])
+        self.assertEqual([(i[n]["number"], i[n]["score"]) for n in s["work"]], [(3, 3), (3, 3)])    # two claims each
+        one = blueprint.state(bot, "someone/project", pulls[:1], now=t0)
+        self.assertEqual(one["work"], ["Spec.Report", "Spec.MaxSpec"])
+        ranking = ("claims", "rank", "number", "direct", "score", "via")
+        self.assertEqual({k: v for k, v in s.items() if k not in ("claims", "interfaces", "work")},
+                         {k: v for k, v in bare.items() if k not in ("claims", "interfaces", "work")})
+        self.assertEqual([{k: v for k, v in x.items() if k not in ranking} for x in s["interfaces"]],
+                         [{k: v for k, v in x.items() if k not in ranking} for x in bare["interfaces"]])
         files = blueprint.render(s)
         self.assertEqual(json.loads(files["state.json"]), s)
         md = files["README.md"]
@@ -197,12 +208,24 @@ class Blueprint(unittest.TestCase):
         late = blueprint.state(bot, None, pulls, now=t0 + 100 * hour)
         self.assertTrue(all(c["expired"] for c in late["claims"]))
         self.assertNotIn("claimed", blueprint.diagram(late))
+        self.assertEqual(late["work"], bare["work"])    # and counts for nothing in the order
         # The project says how long a claim stands.
         real = type(bot.hub).config
         with unittest.mock.patch.object(type(bot.hub), "config",
                                         lambda *a: {**real(*a), "coordination": {"claim_ttl_hours": 100}}):
             long = blueprint.state(bot, None, pulls, now=t0)
         self.assertEqual((long["claim_ttl_hours"], [c["expired"] for c in long["claims"]]), (100, [False] * 5))
+        # And a maintainer's estimates: the work to solve an interface directly. A name that
+        # is no interface is not read, nor a number that is no amount of work.
+        with unittest.mock.patch.object(type(bot.hub), "config", lambda *a: {
+                **real(*a), "coordination": {"claim_penalty": 0},
+                "estimates": {"Spec.MaxSpec": 5, "Spec.Pos": 2, seed: 4, "Spec.Nothing": 1, "Spec.Report": 0}}):
+            est = blueprint.state(bot, None, pulls, now=t0)
+        self.assertEqual(est["estimates"], {"Spec.MaxSpec": 5, "Spec.Pos": 2, seed: 4})
+        j = {x["name"]: x for x in est["interfaces"]}
+        self.assertEqual(est["work"], ["Spec.Report", "Spec.MaxSpec"])
+        self.assertEqual([(j[n]["number"], j[n]["direct"], j[n]["score"], j[n]["via"]) for n in est["work"]],
+                         [(1, 1, 1, None), (5, 5, 5, None)])
         # The ledger: each claim once, and that it lapsed once.
         before = len(bot.ledger())
         blueprint.note_claims(bot, s)

@@ -61,10 +61,50 @@ def workList (roots : List Iface) (cs : List Contribution) : Bool :=
   st.open_.all (fun i => !solved cs i && !refuted cs i) &&
   -- everything listed is a root or is required by a live plan for something listed
   st.open_.all (fun i => roots.contains i ||
-    cs.any fun c => c.requires.contains i && !dead cs c && st.open_.contains c.provides) &&
+    cs.any fun c => c.requires.contains i && !dead cs c && c.provides != i && st.open_.contains c.provides) &&
   -- and everything such a plan requires that is still open is listed
-  cs.all fun c => !(st.open_.contains c.provides && !dead cs c) ||
+  cs.all fun c => !(st.open_.contains c.provides && !dead cs c && !c.requires.contains c.provides) ||
     c.requires.all fun r => solved cs r || refuted cs r || st.open_.contains r
+
+/-- `rank_same_list_stmt` and `rank_ordered_stmt`. -/
+def rankList (roots : List Iface) (cs : List Contribution) (g : Guidance) : Bool :=
+  let r := rank roots cs g
+  let names := r.map (·.iface)
+  let work := (status roots cs).open_
+  names.length == work.length && work.all names.contains && (addNew [] names).length == names.length &&
+  (List.range (r.length - 1)).all fun k =>
+    match r[k]?, r[k + 1]? with
+    | some a, some b => before a b
+    | _, _ => false
+
+/-- `numbers_of_open_stmt` and `numbers_fixpoint_stmt`. -/
+def numbersSound (roots : List Iface) (cs : List Contribution) (g : Guidance) : Bool :=
+  let n := numbers roots cs g
+  (ifacesIn roots cs).all fun i =>
+    (if solved cs i then numberOf n i == some 0
+     else if refuted cs i then numberOf n i == none
+     else match numberOf n i with | some k => 1 ≤ k | none => false) &&
+    numberOf n i == numberAt cs (witnesses cs) g (leavesOf roots cs g) n i
+
+/-- `rank_scored_stmt`. -/
+def rankScored (roots : List Iface) (cs : List Contribution) (g : Guidance) : Bool :=
+  (rank roots cs g).all fun e => e.direct.isNone || e.score.isSome
+
+/-- `claims_raise_stmt`. -/
+def claimsRaise (roots : List Iface) (cs : List Contribution) (g : Guidance) : Bool :=
+  let bare := numbers roots cs { g with claims := [] }
+  let with_ := numbers roots cs g
+  (ifacesIn roots cs).all fun i => Cost.le (numberOf bare i) (numberOf with_ i)
+
+/-- `circular_plan_inert_stmt`, for a plan of `i` from itself and `also`,
+under a number not in use. -/
+def circularInert (roots : List Iface) (cs : List Contribution) (g : Guidance) (i : Iface)
+    (also : List Iface) : Bool :=
+  let c : Contribution := { id := cs.length + 1000, provides := i, requires := i :: also, imports := [], verified := false }
+  i == bottom ||
+    ((status roots (cs ++ [c])).open_ == (status roots cs).open_ &&
+     (ifacesIn roots cs).all fun j =>
+      numberOf (numbers roots (cs ++ [c]) g) j == numberOf (numbers roots cs g) j)
 
 def removeWhole (files missing : List String) : Bool :=
   let ids := prsOf missing

@@ -227,6 +227,7 @@ function mark() {
 
 const claimed = (i) => i && i.state === "open" && i.claims.some((c) => !c.expired) ? ", claimed" : "";
 const ilist = (names) => names.map((n) => `<button class="pick" data-go="i:${esc(n)}">${esc(n)} <span class="muted">${byName[n] ? SHOWN[byName[n].state].join(" ") + claimed(byName[n]) : ""}</span></button>`).join("");
+const wlist = (names) => names.map((n) => { const i = byName[n]; return `<button class="pick" data-go="i:${esc(n)}">${i.rank}. ${esc(n)} <span class="muted">${i.score === null ? "through its plan" : "to a root: " + i.score}${claimed(i)}</span></button>`; }).join("");
 const klist = (ids) => ids.map((n) => `<button class="pick" data-go="${byId[n] && byId[n].kind === "plan" ? "p:" + n : ""}">P${n} <span class="muted">${byId[n] ? byId[n].kind + (byId[n].dead ? ", dead" : "") + (byId[n].author ? ", from " + esc(byId[n].author) : "") : ""}</span></button>`).join("") || '<span class="muted">none</span>';
 
 function select(id) {
@@ -240,6 +241,7 @@ function select(id) {
       (i.doc ? `<p>${esc(i.doc)}</p>` : "") +
       (url ? `<p><a href="${url}">${esc(i.path)}</a></p>` : i.path ? `<p><code>${esc(i.path)}</code></p>` : "") +
       (i.state === "open" ? `<p>To solve it: a pull request adding <code>Contrib/P&lt;n&gt;.lean</code> with <code>term : ${esc(i.name)}</code>, taking as arguments any new interfaces it declares.</p>` : "") +
+      (i.state === "open" ? `<p>${i.rank ? `Number ${i.rank} on the work list. ` : ""}Work left: ${i.number === null ? "not known" : i.number}${i.via ? ` (through P${i.via})` : ""}${i.score !== null ? `; to a root: ${i.score}` : ""}.</p>` : "") +
       (i.claims.length ? `<h2>Claimed by</h2>` + i.claims.map((c) => `<div>${pr(c.pr)} ${esc(c.author)}${c.expired ? ' <span class="muted">(lapsed)</span>' : ""}</div>`).join("") : "") +
       `<h2>Fills</h2>${klist(i.fills)}<h2>Plans</h2>${klist(i.plans)}` +
       (i.refuted_by.length ? `<h2>Refuted by</h2>${klist(i.refuted_by)}` : "") +
@@ -251,7 +253,8 @@ function select(id) {
       (url ? `<p><a href="${url}">${esc(k.path)}</a></p>` : "") +
       `<h2>Provides</h2>${ilist([k.provides])}<h2>Requires all of</h2>${ilist([...new Set(k.requires)])}`;
   } else {
-    h = `<h2>Open: what can be worked on</h2>` + (ilist(S.work) || '<span class="muted">Nothing is open.</span>') +
+    h = `<h2>Open: what can be worked on</h2>` + (wlist(S.work) || '<span class="muted">Nothing is open.</span>') +
+      `<p class="muted">In the order to take it. To a root: the least work left, in interfaces still to solve, on a way to a root that solves this one directly. A standing claim counts as ${S.claim_penalty} more.</p>` +
       `<p class="muted">To work on one, open a draft pull request with the line <code>Claims: &lt;interface&gt;</code> in its description; its number is the one your contribution will have. A claim blocks nobody and lapses after ${S.claim_ttl_hours} hours with nothing happening.${S.claims === null ? " Claims were not read for this page." : ""}</p>` +
       `<p class="muted">Select a box or a circle for details.</p>` +
       (S.broken.prs.length ? `<h2>Broken</h2><p>No longer build and count for nothing: ${S.broken.prs.map(pr).join(", ")}</p>` : "");
