@@ -153,7 +153,7 @@ class Clone:
         notes = []
         if found["state"] != "open":
             notes.append(f"{iface} is {blueprint.SHOWN[found['state']][1]}, not open; a second solution is still a contribution")
-        standing = [c for c in found.get("claims", []) if not c["expired"]]
+        standing = [c for c in found.get("claims", []) if not c["expired"] and c["pr"] != pr]
         if standing:
             notes.append("already claimed by " + ", ".join(f"#{c['pr']} {c['author']}" for c in standing)
                          + "; a claim blocks nobody")

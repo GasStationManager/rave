@@ -1117,6 +1117,20 @@ Two jobs that list the pull requests at nearly the same time may write the
 state in either order, so the older list can be the one that stays until
 the next run.
 
+Run on the test repository of §6.7. A draft pull request with the claiming
+line was not gated; its job wrote the state, with the claim on the work
+list, in under a minute, and the ledger got the entry. The file was then
+written, checked in the clone and pushed with `send` (§8.3); marked ready,
+the pull request was gated and merged, and the state no longer listed the
+claim. A second claim was opened by the `claim` command itself and went
+the same way. Marking ready from the command was not exercised there: the
+access that run had did not allow it, and the pull requests were marked
+ready by other means. One run was seen cancelled: a push and the marking
+ready arrived in the same second and shared a concurrency group, in which
+a newer run takes the place of one still waiting. Had the one waiting been
+the gate's, the pull request would not have been gated. The runs that only
+write the state are now a group of their own.
+
 Duplicates (a second fill of a solved interface) are accepted by default,
 because alternatives are useful at link time. A project can turn this off.
 

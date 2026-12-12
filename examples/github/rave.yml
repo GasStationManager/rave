@@ -37,10 +37,17 @@ permissions:
   contents: write
   pull-requests: write
 
-# One job per pull request at a time. Jobs of different pull requests run
+# One gate per pull request at a time; a newer event of the same pull request
+# takes the place of one still waiting. Jobs of different pull requests run
 # side by side: main moves only by a push that names the main a job checked.
+# The runs that only write the state again are a group of their own, so that
+# one of them never takes the place of a gate that is waiting.
 concurrency:
-  group: rave-${{ github.event.pull_request.number || 'by-hand' }}
+  group: >-
+    rave-${{ github.event_name != 'pull_request_target' && 'by-hand'
+    || !github.event.pull_request.draft
+    && contains(fromJSON('["opened", "synchronize", "reopened", "ready_for_review"]'), github.event.action)
+    && github.event.pull_request.number || 'claims' }}
 
 jobs:
   gate:
