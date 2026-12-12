@@ -117,7 +117,13 @@ The work list is in the order to take it: what brings some root closest
 comes first, and an interface someone has claimed counts as more work, so
 that the next to come looks elsewhere first. Maintainers can say how much
 work an interface is in `rave.toml` (`[estimates]`, `"Spec.Report" = 5`).
-None of this is read by the gate (DESIGN §8.4).
+A second list, for those who test interfaces for refutations, has the
+most doubtful first: claims dropped on an interface make it more doubtful,
+someone who looked and found nothing makes it less, and `[doubts]` in
+`rave.toml` sets the figure outright. None of this is read by the gate
+(DESIGN §8.4). All of it is computed from main, the ledger and the pull
+requests, with no agent of the maintainers'; the tables are where
+maintainers steer if they want to (DESIGN §8.6).
 
 **A worker** is those commands in a loop around an agent of yours, with
 your keys: take the first entry of the list, claim it, let the agent

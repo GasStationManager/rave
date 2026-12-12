@@ -137,13 +137,20 @@ def handle (j : Json) : Except String Json := do
     let cs := atLevel (← levelOf j) (← field j "contributions")
     let roots : List Iface ← field j "roots"
     let g : Guidance := { estimates := ← fieldD j "estimates" [], claims := ← fieldD j "claims" [],
-                          penalty := ← fieldD j "penalty" 1 }
+                          penalty := ← fieldD j "penalty" 1, doubts := ← fieldD j "doubts" [],
+                          dropped := ← fieldD j "dropped" [], looks := ← fieldD j "looks" [] }
     let cost : Cost → Json := fun c => match c with | some k => toJson k | none => .null
     return Json.mkObj [
       ("entries", toJson ((rank roots cs g).map fun e => Json.mkObj [
         ("iface", e.iface), ("number", cost e.number), ("direct", cost e.direct), ("score", cost e.score),
-        ("claims", e.claims), ("via", match e.via with | some k => toJson k | none => .null)])),
+        ("claims", e.claims), ("via", match e.via with | some k => toJson k | none => .null),
+        ("doubt", cost e.doubt)])),
       ("numbers", Json.mkObj ((numbers roots cs g).map fun (i, c) => (i, cost c))),
+      -- The doubt number per interface, and the work list in the order to test it for refutations.
+      ("doubts", Json.mkObj ((doubtNumbers roots cs g).map fun (i, c) => (i, cost c))),
+      ("doubt_direct", Json.mkObj ((ifacesIn roots cs).map fun i => (i, toJson (doubtDirect g i)))),
+      ("doubtful", toJson ((doubtful roots cs g).map fun e => Json.mkObj [
+        ("iface", e.iface), ("doubt", cost e.number), ("target", e.target), ("damage", e.damage)])),
       ("leaves", toJson (leavesOf roots cs g))]
   | "link" =>
     let cs := atLevel (← levelOf j) (← field j "contributions")

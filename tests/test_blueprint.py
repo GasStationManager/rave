@@ -190,11 +190,13 @@ class Blueprint(unittest.TestCase):
         self.assertEqual([(i[n]["number"], i[n]["score"]) for n in s["work"]], [(3, 3), (3, 3)])    # two claims each
         one = blueprint.state(bot, "someone/project", pulls[:1], now=t0)
         self.assertEqual(one["work"], ["Spec.Report", "Spec.MaxSpec"])
-        ranking = ("claims", "rank", "number", "direct", "score", "via", "tried")
-        self.assertEqual({k: v for k, v in s.items() if k not in ("claims", "interfaces", "work", "attention")},
-                         {k: v for k, v in bare.items() if k not in ("claims", "interfaces", "work", "attention")})
+        ranking = ("claims", "rank", "number", "direct", "score", "via", "tried", "doubt", "doubt_direct")
+        moved = ("claims", "interfaces", "work", "attention", "doubtful", "looks")
+        self.assertEqual({k: v for k, v in s.items() if k not in moved},
+                         {k: v for k, v in bare.items() if k not in moved})
         # What was tried before is known only with the pull requests, and nothing was yet.
-        self.assertEqual((bare["attention"], i["Spec.Report"]["tried"]), (None, {"dropped": [103], "refusals": 0}))
+        self.assertEqual((bare["attention"], i["Spec.Report"]["tried"]),
+                         (None, {"dropped": [103], "refusals": 0, "looked": []}))
         self.assertEqual(s["attention"], [])
         self.assertTrue(all(x["tried"] is None for x in bare["interfaces"]))
         self.assertEqual([{k: v for k, v in x.items() if k not in ranking} for x in s["interfaces"]],
@@ -250,8 +252,8 @@ class Blueprint(unittest.TestCase):
         self.assertEqual(bot.submit(105, self.hub.rev("refs/heads/main"))["decision"], "refuse")
         gone = blueprint.state(bot, "someone/project", [], now=t0)
         g = {x["name"]: x["tried"] for x in gone["interfaces"]}
-        self.assertEqual(g["Spec.MaxSpec"], {"dropped": [101, 102], "refusals": 0})
-        self.assertEqual(g["Spec.Report"], {"dropped": [102, 103, 105], "refusals": 1})
+        self.assertEqual(g["Spec.MaxSpec"], {"dropped": [101, 102], "refusals": 0, "looked": []})
+        self.assertEqual(g["Spec.Report"], {"dropped": [102, 103, 105], "refusals": 1, "looked": []})
         self.assertEqual((gone["attention"], gone["attention_after"]), (["Spec.Report"], 3))
         self.assertEqual(gone["work"], bare["work"])           # it changes no order
         md = blueprint.markdown(gone)
@@ -265,6 +267,64 @@ class Blueprint(unittest.TestCase):
         with unittest.mock.patch.object(type(bot.hub), "config",
                                         lambda *a: {**real(*a), "coordination": {"attention_after": 2}}):
             self.assertEqual(blueprint.state(bot, None, [], now=t0)["attention"], ["Spec.MaxSpec", "Spec.Report"])
+
+    def test_7_doubt(self):
+        # After test 5 the ledger has two claims dropped on MaxSpec and three on Report.
+        bot, t0 = self.bot, 1_800_000_000.0
+        at = "2027-01-15T08:00:00Z"
+        pull = lambda n, user, body, state="closed": {"number": n, "user": user, "title": "t", "body": body,
+                                                      "draft": True, "updated_at": at, "state": state}
+        doubt = lambda s: {i["name"]: (i["doubt"], i["doubt_direct"]) for i in s["interfaces"] if i["state"] == "open"}
+        # Nothing known of doubt but the dropped claims: each makes its interface more doubtful.
+        none = blueprint.state(bot, "someone/project", [], now=t0)
+        self.assertEqual(doubt(none), {"Spec.MaxSpec": (1, 1), "Spec.Report": (1, 1)})
+        # Without the pull requests nothing is known, and every interface has the same.
+        bare = blueprint.state(bot, "someone/project")
+        self.assertEqual((doubt(bare), bare["looks"]), ({"Spec.MaxSpec": (3, 3), "Spec.Report": (3, 3)}, None))
+        # A pull request, open or closed, says that its author looked for a refutation and
+        # found none. Two contributors looked at MaxSpec; one of them twice, which counts once.
+        pulls = [pull(301, "quinn", "Claims: Spec.MaxSpec\n\nNot refuted: Spec.MaxSpec"),
+                 pull(302, "quinn", "not refuted: `Spec.MaxSpec`"),
+                 pull(303, "rupert", "- Not refuted: Spec.MaxSpec\nIt is not refuted: Spec.Report yet"),
+                 pull(304, "sybil", "Not refuted: Spec.Nothing", state="open")]
+        s = blueprint.state(bot, "someone/project", pulls, now=t0)
+        self.assertEqual(s["claims"], [])                      # a closed pull request claims nothing
+        self.assertEqual([(l["pr"], l["author"], l["interface"]) for l in s["looks"]],
+                         [(301, "quinn", "Spec.MaxSpec"), (302, "quinn", "Spec.MaxSpec"), (303, "rupert", "Spec.MaxSpec")])
+        i = {x["name"]: x for x in s["interfaces"]}
+        self.assertEqual(i["Spec.MaxSpec"]["tried"]["looked"], ["quinn", "rupert"])
+        self.assertEqual(doubt(s), {"Spec.MaxSpec": (3, 3), "Spec.Report": (1, 1)})
+        # The list for refuters has the more doubtful first. The work list is in the order
+        # it had: the two are level otherwise, and the less doubtful stays first.
+        self.assertEqual([(e["iface"], e["doubt"], e["target"], e["damage"]) for e in s["doubtful"]],
+                         [("Spec.Report", 1, "Spec.Report", 0), ("Spec.MaxSpec", 3, "Spec.MaxSpec", 0)])
+        self.assertEqual(s["work"], ["Spec.MaxSpec", "Spec.Report"])
+        md = blueprint.render(s)["README.md"]
+        self.assertIn("**To test for a refutation**", md)
+        self.assertIn("/Spec/Max.lean): 3; looked at by quinn, rupert", md)
+        self.assertLess(md.index("/Spec/Report.lean): 1"), md.index("/Spec/Max.lean): 3"))
+        # The ledger has each look once, and the state reads it from there afterwards.
+        before = len(bot.ledger())
+        blueprint.note_claims(bot, s)
+        blueprint.note_claims(bot, s)
+        self.assertEqual([(e["event"], e["pr"], e["author"], e["interface"]) for e in bot.ledger()[before:]],
+                         [("looked", 301, "quinn", "Spec.MaxSpec"), ("looked", 302, "quinn", "Spec.MaxSpec"),
+                          ("looked", 303, "rupert", "Spec.MaxSpec")])
+        later = blueprint.state(bot, "someone/project", [], now=t0)
+        self.assertEqual((doubt(later), later["looks"]), (doubt(s), []))
+        # A maintainer's figures replace all that, and the order of both lists follows them.
+        real = type(bot.hub).config
+        with unittest.mock.patch.object(type(bot.hub), "config", lambda *a: {
+                **real(*a), "doubts": {"Spec.MaxSpec": 1, "Spec.Report": 5, "Spec.Nothing": 1, "Spec.Pos": 0}}):
+            set_ = blueprint.state(bot, "someone/project", [], now=t0)
+        self.assertEqual(set_["doubts"], {"Spec.MaxSpec": 1, "Spec.Report": 5})
+        self.assertEqual(doubt(set_), {"Spec.MaxSpec": (1, 1), "Spec.Report": (5, 5)})
+        self.assertEqual([e["iface"] for e in set_["doubtful"]], ["Spec.MaxSpec", "Spec.Report"])
+        self.assertEqual(set_["work"], ["Spec.Report", "Spec.MaxSpec"])
+        # None of it changes what is open, solved or how much work is left.
+        same = lambda s: [(x["name"], x["state"], x["number"], x["score"]) for x in s["interfaces"]]
+        self.assertEqual(same(set_), same(later))
+        self.assertEqual(same(bare), same(later))
 
     def test_6_claims_from_a_job(self):
         job = self.tmp / "job6"

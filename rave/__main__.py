@@ -100,8 +100,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--publish", action="store_true", help="put them on a branch of the repository")
     p.add_argument("--state-branch", default="rave-state")
     p.add_argument("--repository", help="owner/name on GitHub, for links to files and pull requests")
-    p.add_argument("--pulls", help="the open pull requests, one JSON object a line (number, title, body, "
-                                   "user, draft, updated_at): claims are read from them")
+    p.add_argument("--pulls", help="the open pull requests and those closed lately, one JSON object a line "
+                                   "(number, title, body, user, draft, updated_at, state): claims are read "
+                                   "from the open ones, and from all who looked for a refutation")
 
     def clone_cmd(name: str, help: str) -> argparse.ArgumentParser:
         p = sub.add_parser(name, help=help)

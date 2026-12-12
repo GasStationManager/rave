@@ -242,7 +242,8 @@ function select(id) {
       (url ? `<p><a href="${url}">${esc(i.path)}</a></p>` : i.path ? `<p><code>${esc(i.path)}</code></p>` : "") +
       (i.state === "open" ? `<p>To solve it: a pull request adding <code>Contrib/P&lt;n&gt;.lean</code> with <code>term : ${esc(i.name)}</code>, taking as arguments any new interfaces it declares.</p>` : "") +
       (i.state === "open" ? `<p>${i.rank ? `Number ${i.rank} on the work list. ` : ""}Work left: ${i.number === null ? "not known" : i.number}${i.via ? ` (through P${i.via})` : ""}${i.score !== null ? `; to a root: ${i.score}` : ""}.</p>` : "") +
-      (i.tried && (i.tried.dropped.length || i.tried.refusals) ? `<p>Tried before: ${i.tried.dropped.length ? "claims dropped: " + i.tried.dropped.map(pr).join(", ") : "no claim dropped"}; refusals at the gate: ${i.tried.refusals}.${(S.attention || []).includes(i.name) ? " ⚠ This may want a plan, or a test for a refutation." : ""}</p>` : "") +
+      (i.state === "open" && i.doubt !== null ? `<p>Doubt: ${i.doubt}${i.doubt < i.doubt_direct ? " (to refute it directly: " + i.doubt_direct + "; less through something that follows from it)" : ""}. <span class="muted">A guess at the work to refute it; small means doubtful.</span></p>` : "") +
+      (i.tried && (i.tried.dropped.length || i.tried.refusals || i.tried.looked.length) ? `<p>Tried before: ${i.tried.dropped.length ? "claims dropped: " + i.tried.dropped.map(pr).join(", ") : "no claim dropped"}; refusals at the gate: ${i.tried.refusals}${i.tried.looked.length ? "; looked for a refutation and found none: " + i.tried.looked.map(esc).join(", ") : ""}.${(S.attention || []).includes(i.name) ? " ⚠ This may want a plan, or a test for a refutation." : ""}</p>` : "") +
       (i.claims.length ? `<h2>Claimed by</h2>` + i.claims.map((c) => `<div>${pr(c.pr)} ${esc(c.author)}${c.expired ? ' <span class="muted">(lapsed)</span>' : ""}</div>`).join("") : "") +
       `<h2>Fills</h2>${klist(i.fills)}<h2>Plans</h2>${klist(i.plans)}` +
       (i.refuted_by.length ? `<h2>Refuted by</h2>${klist(i.refuted_by)}` + (i.refuted_by.length > 1 ? `<p class="muted">The first shows a contradiction. The others lead to it from this interface: what is refuted follows from it.</p>` : "") : "") +
@@ -257,6 +258,8 @@ function select(id) {
     h = `<h2>Open: what can be worked on</h2>` + (wlist(S.work) || '<span class="muted">Nothing is open.</span>') +
       `<p class="muted">In the order to take it. To a root: the least work left, in interfaces still to solve, on a way to a root that solves this one directly. A standing claim counts as ${S.claim_penalty} more.</p>` +
       `<p class="muted">To work on one, open a draft pull request with the line <code>Claims: &lt;interface&gt;</code> in its description; its number is the one your contribution will have. A claim blocks nobody and lapses after ${S.claim_ttl_hours} hours with nothing happening.${S.claims === null ? " Claims were not read for this page." : ""}</p>` +
+      (S.doubtful.length ? `<h2>To test for a refutation</h2>` + S.doubtful.slice(0, 5).map((e) => `<button class="pick" data-go="i:${esc(e.target)}">${esc(e.target)} <span class="muted">doubt ${e.doubt}${e.target !== e.iface ? ", would refute " + esc(e.iface) : ""}${e.damage ? ", would spare " + e.damage : ""}</span></button>`).join("") +
+        `<p class="muted">Most doubtful first. The number is a guess at the work to refute an interface: less after claims on it were dropped, more after someone looked and found nothing.</p>` : "") +
       `<p class="muted">Select a box or a circle for details.</p>` +
       (S.broken.prs.length ? `<h2>Broken</h2><p>No longer build and count for nothing: ${S.broken.prs.map(pr).join(", ")}</p>` : "");
   }

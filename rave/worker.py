@@ -39,12 +39,17 @@ def candidates(s: dict, task: str = "fill", only: list[str] = (), attention: boo
                skip: set[str] = frozenset()) -> list[str]:
     """What a worker may take, in the order to take it. For filling: the
     work list as ranked, without the entries that are ranked through a plan
-    of theirs. For planning and refuting: every open entry, or with
-    `attention` those the state says need a second look. A refuter can also
-    be sent, by name, to an interface nothing needs."""
+    of theirs. For planning: every open entry. For refuting: the state's
+    list of where to look, the most doubtful first. With `attention`, for
+    either: the entries the state says need a second look. A refuter can
+    also be sent, by name, to an interface nothing needs."""
     by_name = {i["name"]: i for i in s["interfaces"]}
     names = [n for n in (s.get("attention", []) if attention else s["work"]) if n in by_name]
-    if task == "refute" and only and not attention:
+    if task == "refute" and not only and not attention and s.get("doubtful"):
+        # The most doubtful first; and where the state says so, not the entry
+        # itself but something that follows from it.
+        names = list(dict.fromkeys(e["target"] for e in s["doubtful"] if e["target"] in by_name))
+    elif task == "refute" and only and not attention:
         # Something that follows from an interface is on no work list (nothing needs
         # it solved), and refuting it refutes the interface: it can be named.
         names = [n for n in only if n in by_name and by_name[n].get("state") in ("open", "idle")]
@@ -73,6 +78,21 @@ def release(clone: Clone, n: int) -> bool:
     project = clone.repository(clone.project)
     return project is not None and gh("api", "-X", "PATCH", f"repos/{project}/pulls/{n}",
                                       "-f", "state=closed", "--silent").returncode == 0
+
+
+def say(clone: Clone, n: int, line: str) -> bool:
+    """Add a line to the pull request's description."""
+    project = clone.repository(clone.project)
+    if project is None:
+        return False
+    r = gh("api", f"repos/{project}/pulls/{n}", "--jq", '.body // ""')
+    if r.returncode != 0:
+        return False
+    body = r.stdout.decode().rstrip("\n")
+    if line in body.splitlines():
+        return True
+    return gh("api", "-X", "PATCH", f"repos/{project}/pulls/{n}", "-f", f"body={body}\n\n{line}",
+              "--silent").returncode == 0
 
 
 def scaffold(clone: Clone, s: dict, iface: str, n: int, task: str) -> None:
@@ -124,6 +144,10 @@ def attempt(clone: Clone, s: dict, iface: str, agent: str, tasks: list[str] = ("
             feedback = (f"{result.get('code', '')} {result.get('detail', '')}\n"
                         + ((result.get("build") or {}).get("log_tail") or ""))
             log(f"P{n} {iface}: refused here, {result.get('code', '')}")
+        if task == "refute":
+            # Looked and found nothing: worth knowing, and the project reads it off
+            # the pull request, open or closed.
+            out["looked"] = say(clone, n, f"Not refuted: {iface}")
     # The files stay where they are, for whoever wants to look.
     return {**out, "outcome": "gave_up", "code": (result or {}).get("code"), "released": release(clone, n)}
 

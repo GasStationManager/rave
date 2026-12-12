@@ -40,6 +40,14 @@ structure Guidance where
   claims : List (Iface × Nat) := []
   /-- What one standing claim adds to the direct work of an interface. -/
   penalty : Nat := 1
+  /-- A maintainer's figure for the work to refute an interface directly.
+  Small means doubtful. -/
+  doubts : List (Iface × Nat) := []
+  /-- How many claims on an interface came to nothing. -/
+  dropped : List (Iface × Nat) := []
+  /-- How many contributors looked for a refutation of an interface and
+  found none. -/
+  looks : List (Iface × Nat) := []
   deriving Repr
 
 /-- The interfaces the roots and contributions speak of. -/
@@ -170,6 +178,115 @@ def contexts (roots : List Iface) (cs : List Contribution) (n : Numbers) : Numbe
   let is := ifacesIn roots cs
   contextLoop roots cs (facts cs) n is (is.length + 1) (is.map fun i => (i, none))
 
+/-! ## Doubt
+
+The second number of proof-number search, for the other question: how much
+work would it take to refute an interface. Small means doubtful. It is a
+guess from what is recorded, it speaks only of the ways found so far, and
+it orders lists and does nothing else. -/
+
+/-- What is assumed of an interface nothing is known about. -/
+def doubtBase : Nat := 3
+
+/-- The work to refute `i` directly: the maintainer's figure if there is
+one; else the base, one more for each contributor who looked and found
+nothing, one less for each claim that came to nothing, and at least one. -/
+def doubtDirect (g : Guidance) (i : Iface) : Nat :=
+  match g.doubts.lookup i with
+  | some d => max d 1
+  | none => max (doubtBase + (g.looks.lookup i).getD 0 - (g.dropped.lookup i).getD 0) 1
+
+/-- A way to refute `i` other than directly: a merged contribution that
+needs `i` for an interface. Refute that interface and solve the rest of
+what the contribution needs, and `i` is refuted (`refuted_back_stmt`). -/
+def doubtStep (c : Contribution) (i : Iface) : Bool :=
+  c.requires.contains i && c.provides != bottom && c.provides != i
+
+/-- The doubt number of `i` given the proof numbers `n` and the doubt
+numbers `d` of the others: nothing left if it is refuted, none if it is
+solved, else the least of refuting it directly and of each step. -/
+def doubtAt (cs : List Contribution) (f : Facts) (g : Guidance) (n d : Numbers) (i : Iface) : Cost :=
+  if f.isRefuted i then some 0
+  else if established f.ws i then none
+  else cs.foldl (fun acc c =>
+    if doubtStep c i then Cost.min acc (Cost.add (numberOf d c.provides) (restOf n c i)) else acc)
+    (some (doubtDirect g i))
+
+def doubtLoop (cs : List Contribution) (f : Facts) (g : Guidance) (n : Numbers) (is : List Iface) :
+    Nat → Numbers → Numbers
+  | 0, d => d
+  | fuel + 1, d =>
+    let d' := is.map fun i => (i, doubtAt cs f g n d i)
+    if d' == d then d else doubtLoop cs f g n is fuel d'
+
+/-- A doubt number per interface. A cheapest way passes through no
+interface twice, so as many rounds as there are interfaces are enough. -/
+def doubtNumbers (roots : List Iface) (cs : List Contribution) (g : Guidance) : Numbers :=
+  let is := ifacesIn roots cs
+  doubtLoop cs (facts cs) g (numbers roots cs g) is (is.length + 1) (is.map fun i => (i, none))
+
+/-- Where the doubt number of `i` comes from, one step on: the interfaces
+that follow from `i` by a step whose cost is that number, and that are not
+refuted already. -/
+def doubtNext (cs : List Contribution) (n d : Numbers) (i : Iface) : List Iface :=
+  match numberOf d i with
+  | some k =>
+    (cs.filter fun c => doubtStep c i && numberOf d c.provides != some 0 &&
+      Cost.add (numberOf d c.provides) (restOf n c i) == some k).map (·.provides)
+  | none => []
+
+def targetLoop (cs : List Contribution) (g : Guidance) (n d : Numbers) :
+    Nat → List Iface → List Iface → Option Iface
+  | 0, _, _ => none
+  | _ + 1, [], _ => none
+  | fuel + 1, x :: todo, seen =>
+    if seen.contains x then targetLoop cs g n d fuel todo seen
+    else if numberOf d x == some (doubtDirect g x) then some x
+    else targetLoop cs g n d fuel (todo ++ doubtNext cs n d x) (x :: seen)
+
+/-- Where to look: the nearest interface, following such steps from `i`,
+whose number is that of refuting it directly. `i` itself if there is none:
+then the way to refute `i` is to solve something. -/
+def doubtTarget (cs : List Contribution) (g : Guidance) (n d : Numbers) (bound : Nat) (i : Iface) : Iface :=
+  (targetLoop cs g n d ((cs.length + 1) * (bound + 1)) [i] []).getD i
+
+/-- The work on other requirements that a refutation of `i` would show
+to be for nothing: over the live plans that need `i` for an open
+interface, what else each needs. -/
+def damage (cs : List Contribution) (f : Facts) (n : Numbers) (i : Iface) : Nat :=
+  cs.foldl (fun acc c =>
+    if c.requires.contains i && c.provides != bottom && isOpen f c.provides && live f c then
+      acc + (restOf n c i).getD 0
+    else acc) 0
+
+/-- An entry of the list for refuters. -/
+structure Doubt where
+  iface : Iface
+  number : Cost
+  /-- The interface to refute directly: `iface`, or something that follows
+  from it. -/
+  target : Iface
+  damage : Nat
+  deriving Repr, BEq
+
+/-- More doubtful first; then where a refutation would spare more work. -/
+def Doubt.before (a b : Doubt) : Bool :=
+  if a.number == b.number then b.damage ≤ a.damage else Cost.le a.number b.number
+
+def insertDoubt (e : Doubt) : List Doubt → List Doubt
+  | [] => [e]
+  | x :: xs => if e.before x then e :: x :: xs else x :: insertDoubt e xs
+
+/-- The work list in the order to test it for refutations. -/
+def doubtful (roots : List Iface) (cs : List Contribution) (g : Guidance) : List Doubt :=
+  let f := facts cs
+  let n := numbers roots cs g
+  let d := doubtNumbers roots cs g
+  let fuel := (ifacesIn roots cs).length
+  ((status roots cs).open_.map fun i =>
+    ({ iface := i, number := numberOf d i, target := doubtTarget cs g n d fuel i
+       damage := damage cs f n i } : Doubt)).foldr insertDoubt []
+
 /-- An entry of the ranked work list. -/
 structure Entry where
   iface : Iface
@@ -183,19 +300,25 @@ structure Entry where
   claims : Nat
   /-- The live plan that gives the number, when a plan does. -/
   via : Option Nat
+  /-- The doubt number. -/
+  doubt : Cost
   deriving Repr, BEq
 
-def entryOf (cs : List Contribution) (f : Facts) (g : Guidance) (leaves : List Iface) (n k : Numbers)
+def entryOf (cs : List Contribution) (f : Facts) (g : Guidance) (leaves : List Iface) (n k dn : Numbers)
     (i : Iface) : Entry :=
   let d := direct g leaves i
   let number := numberOf n i
   { iface := i, number, direct := d, score := Cost.add (numberOf k i) d, claims := claimsOn g i
+    doubt := numberOf dn i
     via := if number.isNone || number == d then none
            else ((livePlans cs f i).find? fun c => planCost n c == number).map (·.id) }
 
-/-- Lower score first, where no score is last; then fewer standing claims. -/
+/-- Lower score first, where no score is last; then fewer standing claims;
+then the less doubtful, where the work is less likely to be for nothing. -/
 def before (a b : Entry) : Bool :=
-  if a.score == b.score then a.claims ≤ b.claims else Cost.le a.score b.score
+  if a.score == b.score then
+    if a.claims == b.claims then Cost.le b.doubt a.doubt else a.claims ≤ b.claims
+  else Cost.le a.score b.score
 
 def insertEntry (e : Entry) : List Entry → List Entry
   | [] => [e]
@@ -207,6 +330,7 @@ def rank (roots : List Iface) (cs : List Contribution) (g : Guidance) : List Ent
   let leaves := leavesOf roots cs g
   let n := numbers roots cs g
   let k := contexts roots cs n
-  ((status roots cs).open_.map (entryOf cs (facts cs) g leaves n k)).foldr insertEntry []
+  let d := doubtNumbers roots cs g
+  ((status roots cs).open_.map (entryOf cs (facts cs) g leaves n k d)).foldr insertEntry []
 
 end Rave

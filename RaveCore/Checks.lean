@@ -116,6 +116,37 @@ def numbersSound (roots : List Iface) (cs : List Contribution) (g : Guidance) : 
      else match numberOf n i with | some k => 1 ≤ k | none => false) &&
     numberOf n i == numberAt cs (facts cs) g (leavesOf roots cs g) n i
 
+/-- `doubt_of_open_stmt`, `doubt_fixpoint_stmt`, `doubt_evidence_stmt` and
+`doubt_inert_stmt`. -/
+def doubtSound (roots : List Iface) (cs : List Contribution) (g : Guidance) : Bool :=
+  let d := doubtNumbers roots cs g
+  let fewer := doubtNumbers roots cs { g with looks := [] }
+  let more := doubtNumbers roots cs { g with dropped := [] }
+  numbers roots cs g == numbers roots cs { g with doubts := [], dropped := [], looks := [] } &&
+  (ifacesIn roots cs).all fun i =>
+    (if refuted cs i then numberOf d i == some 0
+     else if solved cs i then numberOf d i == none
+     else match numberOf d i with | some k => 1 ≤ k && k ≤ doubtDirect g i | none => false) &&
+    numberOf d i == doubtAt cs (facts cs) g (numbers roots cs g) d i &&
+    Cost.le (numberOf fewer i) (numberOf d i) && Cost.le (numberOf d i) (numberOf more i)
+
+/-- `doubtful_list_stmt` and `doubtful_target_stmt`. -/
+def doubtfulList (roots : List Iface) (cs : List Contribution) (g : Guidance) : Bool :=
+  let q := doubtful roots cs g
+  let names := q.map (·.iface)
+  let work := (status roots cs).open_
+  let d := doubtNumbers roots cs g
+  names.length == work.length && work.all names.contains && (addNew [] names).length == names.length &&
+  ((List.range (q.length - 1)).all fun k =>
+    match q[k]?, q[k + 1]? with
+    | some a, some b => a.before b
+    | _, _ => false) &&
+  q.all fun e =>
+    e.number == numberOf d e.iface &&
+    (e.target == e.iface ||
+      (!solved cs e.target && !refuted cs e.target &&
+       numberOf d e.target == some (doubtDirect g e.target) && Cost.le (numberOf d e.target) e.number))
+
 /-- `rank_scored_stmt`. -/
 def rankScored (roots : List Iface) (cs : List Contribution) (g : Guidance) : Bool :=
   (rank roots cs g).all fun e => e.direct.isNone || e.score.isSome

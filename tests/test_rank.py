@@ -15,9 +15,10 @@ def c(id: int, provides: str, *requires: str) -> dict:
     return {"id": id, "provides": provides, "requires": list(requires), "imports": [], "verified": False}
 
 
-def rank(roots, cs, estimates=(), claims=(), penalty=1) -> dict:
+def rank(roots, cs, estimates=(), claims=(), penalty=1, **doubt) -> dict:
     r = core({"op": "rank", "roots": roots, "contributions": cs, "estimates": list(estimates),
-              "claims": list(claims), "penalty": penalty})
+              "claims": list(claims), "penalty": penalty, **{k: list(v.items()) for k, v in doubt.items()}})
+    r["refuters"] = [(e["iface"], e["doubt"], e["target"]) for e in r["doubtful"]]
     r["order"] = [e["iface"] for e in r["entries"]]
     r["scores"] = {e["iface"]: e["score"] for e in r["entries"]}
     return r
@@ -118,6 +119,44 @@ class Rank(unittest.TestCase):
         # If a contradiction follows from nothing, the alarm is on and everything is refuted.
         s = status(["R", "Q"], [c(1, "A"), c(2, "False", "A")])
         self.assertEqual((s["alarm"], s["refuted"], s["open"]), (True, ["R", "Q", "A"], []))
+
+    def test_doubt(self):
+        # Nothing recorded: every interface has the same doubt, and the list for refuters
+        # has first the entries whose refutation would spare the most work on others.
+        r = rank(["R", "S"], TWO)
+        self.assertEqual(r["doubts"], {i: 3 for i in "RSABCD"})
+        self.assertEqual([(e["iface"], e["damage"]) for e in r["doubtful"]],
+                         [("A", 2), ("B", 2), ("C", 2), ("R", 0), ("S", 0), ("D", 0)])
+        self.assertEqual(r["order"], ["D", "A", "B", "C", "R", "S"])                 # as without doubt
+        # Claims dropped make an interface more doubtful, and someone who looked for a
+        # refutation and found none makes it less. Refuters go to the doubtful first; among
+        # work that is level otherwise, the less doubtful comes first.
+        r = rank(["R", "S"], TWO, dropped={"B": 2}, looks={"C": 1})
+        self.assertEqual((r["doubts"]["A"], r["doubts"]["B"], r["doubts"]["C"]), (3, 1, 4))
+        self.assertEqual([i for i, _, _ in r["refuters"]], ["B", "A", "R", "S", "D", "C"])
+        self.assertEqual(r["order"], ["D", "C", "A", "B", "R", "S"])
+        self.assertEqual(r["numbers"], rank(["R", "S"], TWO)["numbers"])              # no proof number moves
+        # A maintainer's figure replaces what is recorded, and is at least one. It is the
+        # work to refute B directly; here there is a cheaper way, through R (3, and 2 to
+        # solve A and C).
+        r = rank(["R", "S"], TWO, dropped={"B": 2}, doubts={"B": 7, "D": 0})
+        self.assertEqual((r["doubts"]["B"], r["doubts"]["D"], r["doubt_direct"]["B"]), (5, 1, 7))
+        # Doubt passes down a plan: if R is doubtful, so is what R is to be solved from.
+        # A with B gives R; refute R and solve B, and A is refuted. Where to look is R.
+        r = rank(["R"], [c(1, "R", "A", "B")], doubts={"R": 1})
+        self.assertEqual(r["doubts"], {"R": 1, "A": 2, "B": 2})
+        self.assertEqual(r["refuters"], [("R", 1, "R"), ("A", 2, "R"), ("B", 2, "R")])
+        # And along what follows from an interface: N follows from A, and N is doubtful.
+        # N is on no work list, and is where a refuter of A should look.
+        r = rank(["A"], [c(1, "N", "A")], doubts={"N": 1})
+        self.assertEqual((r["order"], r["doubts"], r["refuters"]), (["A"], {"A": 1, "N": 1}, [("A", 1, "N")]))
+        # N is refuted, and follows from A and X together: the way to refute A is to solve X.
+        # There is nothing for a refuter to look at but A itself.
+        r = rank(["A"], [c(1, "N", "A", "X"), c(2, "False", "N")])
+        self.assertEqual((r["doubts"], r["refuters"]), ({"A": 1, "N": 0, "X": 1}, [("A", 1, "A")]))
+        # A solved interface has no doubt number, and nothing passes through it.
+        r = rank(["A"], [c(1, "N", "A"), c(2, "N")], doubts={"N": 1})
+        self.assertEqual(r["doubts"], {"A": 3, "N": None})
 
 
 if __name__ == "__main__":

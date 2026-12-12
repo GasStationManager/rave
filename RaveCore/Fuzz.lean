@@ -69,7 +69,11 @@ def genGuidance (c : Case) : G Guidance := do
   let estimates ← estimated.mapM fun i => do return (i, 1 + (← below 5))
   let claimed ← subsetOf c.ifaces 3
   let claims ← claimed.mapM fun i => do return (i, 1 + (← below 2))
-  return { estimates, claims, penalty := ← below 4 }
+  let doubted ← subsetOf c.ifaces 2
+  let doubts ← doubted.mapM fun i => do return (i, 1 + (← below 5))
+  let dropped ← (← subsetOf c.ifaces 3).mapM fun i => do return (i, 1 + (← below 4))
+  let looks ← (← subsetOf c.ifaces 3).mapM fun i => do return (i, 1 + (← below 3))
+  return { estimates, claims, penalty := ← below 4, doubts, dropped, looks }
 
 def genSelection (c : Case) : G Selection :=
   c.ifaces.filterMapM fun i => do
@@ -285,6 +289,8 @@ def caseRound (seed : Nat) (r : Report) : Report := Id.run do
     r := r.check "numbers_sound" seed (Checks.numbersSound c.roots c.cs g)
     r := r.check "rank_scored" seed (Checks.rankScored c.roots c.cs g)
     r := r.check "claims_raise" seed (Checks.claimsRaise c.roots c.cs g)
+    r := r.check "doubt_sound" seed (Checks.doubtSound c.roots c.cs g)
+    r := r.check "doubtful_list" seed (Checks.doubtfulList c.roots c.cs g)
     for i in c.ifaces do
       r := r.check "circular_plan_inert" seed (Checks.circularInert c.roots c.cs g i [])
       r := r.check "circular_plan_inert" seed (Checks.circularInert c.roots c.cs g i extra.requires)
@@ -300,6 +306,18 @@ def caseRound (seed : Nat) (r : Report) : Report := Id.run do
   r := r.count "rank: an interface that waits for a circle and is no leaf"
     ((ifacesIn planned.roots planned.cs).any fun i => isOpen (facts planned.cs) i && !circled.contains i &&
       (livePlans planned.cs (facts planned.cs) i).any fun k => k.requires.any circled.contains)
+  let q := doubtful planned.roots planned.cs pg
+  let q0 := doubtful planned.roots planned.cs {}
+  r := r.count "doubt: a number is less than refuting directly (it comes through a step)"
+    (q.any fun e => match e.number with | some k => k < doubtDirect pg e.iface | none => false)
+  r := r.count "doubt: an entry says to look at something that follows from it" (q.any fun e => e.target != e.iface)
+  r := r.count "doubt: the way to refute an entry is to solve something" (q.any fun e =>
+    e.target == e.iface && match e.number with | some k => k < doubtDirect pg e.iface | none => false)
+  r := r.count "doubt: a refutation would spare work" (q0.any fun e => e.damage > 0)
+  r := r.count "doubt: what is recorded changes the order for refuters" (q.map (·.iface) != q0.map (·.iface))
+  r := r.count "doubt: what is recorded changes the order of the work list"
+    ((rank planned.roots planned.cs pg).map (·.iface) !=
+      (rank planned.roots planned.cs { pg with doubts := [], dropped := [], looks := [] }).map (·.iface))
   r := r.count "rank: a plan with more than one open requirement"
     (plain.any fun e => match e.number with | some k => k > 1 | none => false)
   for k in c.cs do

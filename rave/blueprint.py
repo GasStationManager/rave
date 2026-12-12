@@ -14,7 +14,7 @@ from pathlib import Path
 from . import shell
 from .shell import Hub, ShellError, core
 
-SCHEMA = 2
+SCHEMA = 3
 BOTTOM = "False"
 #: The files a published state consists of.
 FILES = ("state.json", "README.md", "index.html")
@@ -57,7 +57,7 @@ def claims(pulls: list[dict], names: list[str], now: float, ttl_hours: float,
     whoever picks work, and used for nothing else."""
     out = []
     for p in sorted(pulls, key=lambda p: p.get("number", 0)):
-        if p.get("number") in merged:
+        if p.get("number") in merged or p.get("state") == "closed":
             continue
         text = f"{p.get('title') or ''}\n{p.get('body') or ''}"
         named = re.findall(r"^[ \t>*-]*claims?:[ \t]*`?([\w.]+)`?[ \t]*\r?$", text, re.I | re.M)
@@ -73,10 +73,24 @@ def claims(pulls: list[dict], names: list[str], now: float, ttl_hours: float,
     return out
 
 
+def looks(pulls: list[dict], names: list[str]) -> list[dict]:
+    """Who looked for a refutation and found none: a pull request, open or
+    closed, with a line `Not refuted: <interface>` in its description. A
+    worker on the task of refuting writes it when it gives up. Like a claim
+    it is text anyone can write, and it moves an order and nothing else."""
+    out = []
+    for p in sorted(pulls, key=lambda p: p.get("number", 0)):
+        named = re.findall(r"^[ \t>*-]*not refuted:[ \t]*`?([\w.]+)`?[ \t]*\r?$", str(p.get("body") or ""), re.I | re.M)
+        for name in dict.fromkeys(named):
+            if name in names and isinstance(p.get("number"), int):
+                out.append({"pr": p["number"], "author": str(p.get("user") or ""), "interface": name})
+    return out
+
+
 def note_claims(bot, s: dict) -> None:
     """Put claims in the ledger: each once, and once more each time it
     lapses (a lapsed claim stands again when something happens on its pull
-    request)."""
+    request). And each look for a refutation that found none, once."""
     def key(event, pr, interface, updated):
         return (event, pr, interface) + ((updated,) if event == "claim_expired" else ())
     seen = {key(e["event"], e["pr"], e["interface"], e.get("updated")) for e in bot.ledger()
@@ -85,14 +99,19 @@ def note_claims(bot, s: dict) -> None:
         for event in ["claim"] + (["claim_expired"] if c["expired"] else []):
             if key(event, c["pr"], c["interface"], c["updated"]) not in seen:
                 bot.record(event, pr=c["pr"], author=c["author"], interface=c["interface"], updated=c["updated"])
+    seen = {(e["pr"], e["interface"]) for e in bot.ledger() if e["event"] == "looked"}
+    for l in s.get("looks") or []:
+        if (l["pr"], l["interface"]) not in seen:
+            bot.record("looked", pr=l["pr"], author=l["author"], interface=l["interface"])
 
 
 def state(bot, repository: str | None = None, pulls: list[dict] | None = None,
           now: float | None = None) -> dict:
-    """The project on main, as the bot reads it. `pulls` is the open pull
+    """The project on main, as the bot reads it. `pulls` is the pull
     requests as the hosting service lists them (number, title, body, user,
-    draft, updated_at), from which claims are read; without it the state
-    says that claims were not read."""
+    draft, updated_at, state): the open ones, from which claims are read,
+    and those closed lately, which may say that someone looked for a
+    refutation. Without it the state says that claims were not read."""
     c = bot.contributions()
     main, files, cs = c["main"], c["files"], c["contributions"]
     at = {level: core({"op": "status", "roots": c["roots"], "contributions": cs, "level": level})
@@ -151,6 +170,10 @@ def state(bot, repository: str | None = None, pulls: list[dict] | None = None,
     given = cfg.get("estimates") if isinstance(cfg.get("estimates"), dict) else {}
     estimates = {n: e for n, e in given.items()
                  if n in names and isinstance(e, int) and not isinstance(e, bool) and e >= 1}
+    # And of the work to refute one directly: small means doubtful.
+    given = cfg.get("doubts") if isinstance(cfg.get("doubts"), dict) else {}
+    doubts = {n: e for n, e in given.items()
+              if n in names and isinstance(e, int) and not isinstance(e, bool) and e >= 1}
     merged = {k["id"] for k in cs} | set(c["broken"]["removed"])
     claimed = None if pulls is None else claims(pulls, names, time.time() if now is None else now, ttl, merged)
     for cl in claimed or []:
@@ -165,8 +188,12 @@ def state(bot, repository: str | None = None, pulls: list[dict] | None = None,
     if isinstance(after, bool) or not isinstance(after, int) or after < 1:
         after = ATTENTION_AFTER
     attention = None
+    looked = None if pulls is None else looks(pulls, names)
     if claimed is not None:
         log = bot.ledger()
+        lookers: dict[str, set[str]] = {}
+        for l in [e for e in log if e["event"] == "looked"] + looked:
+            lookers.setdefault(l["interface"], set()).add(l["author"])
         refusals: dict[int, int] = {}
         for e in log:
             if e["event"] == "gate" and not e.get("dry_run") and e["decision"]["decision"] != "accept":
@@ -176,7 +203,9 @@ def state(bot, repository: str | None = None, pulls: list[dict] | None = None,
                           | {cl["pr"] for cl in i["claims"]})
             standing_now = {cl["pr"] for cl in i["claims"] if not cl["expired"]}
             i["tried"] = {"dropped": [n for n in ever if n not in merged and n not in standing_now],
-                          "refusals": sum(refusals.get(n, 0) for n in ever)}
+                          "refusals": sum(refusals.get(n, 0) for n in ever),
+                          # who looked for a refutation of it and found none
+                          "looked": sorted(lookers.get(i["name"], ()))}
     else:
         for i in interfaces:
             i["tried"] = None
@@ -184,14 +213,21 @@ def state(bot, repository: str | None = None, pulls: list[dict] | None = None,
     # The order to take the work in (the core's ranking): standing claims
     # and estimates move it, and nothing else reads them.
     standing = {i["name"]: sum(1 for cl in i["claims"] if not cl["expired"]) for i in interfaces}
+    tried = {i["name"]: i["tried"] for i in interfaces if i["tried"]}
     ranked = core({"op": "rank", "roots": c["roots"], "contributions": cs, "level": "compiled",
                    "estimates": sorted(estimates.items()), "penalty": penalty,
-                   "claims": sorted((n, k) for n, k in standing.items() if k)})
+                   "claims": sorted((n, k) for n, k in standing.items() if k),
+                   # What is recorded of doubt: a maintainer's figures, claims that came to
+                   # nothing, and contributors who looked for a refutation and found none.
+                   "doubts": sorted(doubts.items()),
+                   "dropped": sorted((n, len(x["dropped"])) for n, x in tried.items() if x["dropped"]),
+                   "looks": sorted((n, len(x["looked"])) for n, x in tried.items() if x["looked"])})
     entries = {e["iface"]: (at_, e) for at_, e in enumerate(ranked["entries"], 1)}
     for i in interfaces:
         at_, e = entries.get(i["name"], (None, {}))
         i.update(number=ranked["numbers"].get(i["name"]), rank=at_, direct=e.get("direct"),
-                 score=e.get("score"), via=e.get("via"))
+                 score=e.get("score"), via=e.get("via"),
+                 doubt=ranked["doubts"].get(i["name"]), doubt_direct=ranked["doubt_direct"].get(i["name"]))
     work = [e["iface"] for e in ranked["entries"]]
     if claimed is not None:
         attention = [n for n in work
@@ -217,6 +253,7 @@ def state(bot, repository: str | None = None, pulls: list[dict] | None = None,
         "interfaces": interfaces, "contributions": contributions, "work": work,
         "claims": claimed, "claim_ttl_hours": ttl, "claim_penalty": penalty, "estimates": estimates,
         "attention": attention, "attention_after": after,
+        "doubts": doubts, "doubtful": ranked["doubtful"], "looks": looked,
         "links": sorted(links, key=lambda l: l["revision"]),
         "broken": {"prs": c["broken"]["removed"], "modules": c["broken"]["modules"]},
         "unreadable": c["refused"], "alarm": at["compiled"]["alarm"],
@@ -253,6 +290,23 @@ def _refuted(s: dict, i: dict) -> str:
     if not by:
         return ""
     return f" by {_pr(s, by[0])}" + (" through " + ", ".join(_pr(s, n) for n in by[1:]) if by[1:] else "")
+
+
+def _doubtful(s: dict, by_name: dict, most: int = 5) -> str:
+    """Where to look for a refutation, most doubtful first."""
+    lines = ["**To test for a refutation**, the most doubtful first. The number is a guess at the work to "
+             "refute the interface: less after claims on it were dropped, more after someone looked and "
+             "found nothing, and no more than that of anything that follows from it. A refutation is a "
+             "pull request like any other, with `term : <interface> → False`.", ""]
+    for e in s["doubtful"][:most]:
+        i = by_name[e["iface"]]
+        where = "" if e["target"] == e["iface"] else f", by refuting {_name(s, by_name[e['target']])}, which follows from it"
+        spare = f"; would spare {e['damage']} of work on what is needed beside it" if e["damage"] else ""
+        looked = f"; looked at by {', '.join(_cell(a) for a in i['tried']['looked'])}" if i["tried"] and i["tried"]["looked"] else ""
+        lines.append(f"- {_name(s, i)}: {e['doubt']}{where}{spare}{looked}")
+    if len(s["doubtful"]) > most:
+        lines.append(f"- and {len(s['doubtful']) - most} more in `state.json` (`doubtful`)")
+    return "\n".join(lines)
 
 
 def _cell(text: str) -> str:
@@ -346,6 +400,7 @@ def markdown(s: dict) -> str:
                 "does the first step and writes the file to start from, `check` runs the gate there, and "
                 "`send` pushes and marks ready."
                 + ("" if s["claims"] is not None else " (Claims were not read for this page.)")]
+        out += ["", _doubtful(s, by_name)]
     else:
         out.append("Nothing is open.")
     out += ["", "## Diagram", "",

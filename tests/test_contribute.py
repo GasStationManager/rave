@@ -29,6 +29,8 @@ if sys.argv[1:4] == ["api", "-X", "POST"] and sys.argv[4].endswith("/pulls"):
     print(40 + sum(1 for c in calls if c[:3] == ["api", "-X", "POST"]))
 elif sys.argv[1:4] == ["api", "-X", "PATCH"]:
     pass
+elif sys.argv[1] == "api" and sys.argv[2].startswith("repos/") and "--jq" in sys.argv:
+    print("Claims: an interface")                  # a pull request's description
 elif sys.argv[1:3] == ["pr", "ready"]:
     sys.exit(int(os.environ.get("FAKE_GH_READY", "0")))
 else:

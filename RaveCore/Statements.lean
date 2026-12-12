@@ -173,6 +173,55 @@ def circular_plan_inert_stmt : Prop :=
     ∀ i, i ∈ ifacesIn roots cs →
       numberOf (numbers roots (cs ++ [c]) g) i = numberOf (numbers roots cs g) i
 
+/-- A refuted interface has no doubt left and a solved one cannot be
+doubted. Any other has a doubt number of at least one and at most the work
+to refute it directly. -/
+def doubt_of_open_stmt : Prop :=
+  ∀ (roots : List Iface) (cs : List Contribution) (g : Guidance) (i : Iface), i ∈ ifacesIn roots cs →
+    (refuted cs i = true → numberOf (doubtNumbers roots cs g) i = some 0) ∧
+    (refuted cs i = false → solved cs i = true → numberOf (doubtNumbers roots cs g) i = none) ∧
+    (refuted cs i = false → solved cs i = false →
+      ∃ k, 1 ≤ k ∧ k ≤ doubtDirect g i ∧ numberOf (doubtNumbers roots cs g) i = some k)
+
+/-- The doubt numbers are what they are defined from. -/
+def doubt_fixpoint_stmt : Prop :=
+  ∀ (roots : List Iface) (cs : List Contribution) (g : Guidance) (i : Iface), i ∈ ifacesIn roots cs →
+    numberOf (doubtNumbers roots cs g) i =
+      doubtAt cs (facts cs) g (numbers roots cs g) (doubtNumbers roots cs g) i
+
+/-- Looking and finding nothing only raises doubt numbers, and claims that
+came to nothing only lower them. -/
+def doubt_evidence_stmt : Prop :=
+  ∀ (roots : List Iface) (cs : List Contribution) (g : Guidance) (i : Iface),
+    Cost.le (numberOf (doubtNumbers roots cs { g with looks := [] }) i)
+      (numberOf (doubtNumbers roots cs g) i) = true ∧
+    Cost.le (numberOf (doubtNumbers roots cs g) i)
+      (numberOf (doubtNumbers roots cs { g with dropped := [] }) i) = true
+
+/-- What is recorded of doubt moves no proof number, and the ranked list is
+the work list whatever it says (`rank_same_list_stmt`). -/
+def doubt_inert_stmt : Prop :=
+  ∀ (roots : List Iface) (cs : List Contribution) (g : Guidance),
+    numbers roots cs g = numbers roots cs { g with doubts := [], dropped := [], looks := [] }
+
+/-- The list for refuters is the work list in another order, the more
+doubtful first. -/
+def doubtful_list_stmt : Prop :=
+  ∀ (roots : List Iface) (cs : List Contribution) (g : Guidance),
+    ((doubtful roots cs g).map (·.iface)).Perm (status roots cs).open_ ∧
+    ∀ (k : Nat) (a b : Doubt), (doubtful roots cs g)[k]? = some a → (doubtful roots cs g)[k + 1]? = some b →
+      a.before b = true
+
+/-- Where an entry says to look is the entry's interface, or an interface
+that is neither solved nor refuted, whose doubt number is that of refuting
+it directly and is no more than the entry's. -/
+def doubtful_target_stmt : Prop :=
+  ∀ (roots : List Iface) (cs : List Contribution) (g : Guidance) (e : Doubt), e ∈ doubtful roots cs g →
+    e.target = e.iface ∨
+    (solved cs e.target = false ∧ refuted cs e.target = false ∧
+     numberOf (doubtNumbers roots cs g) e.target = some (doubtDirect g e.target) ∧
+     Cost.le (numberOf (doubtNumbers roots cs g) e.target) e.number = true)
+
 /-- Removing the pull requests whose files did not build takes every file
 of each such pull request, no file of another, and outside the contributed
 directories only links and records. -/

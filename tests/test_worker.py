@@ -132,6 +132,13 @@ class Worker(unittest.TestCase):
         n = done[0]["pr"]
         self.assertEqual(sum(1 for a in self.asked() if a[:3] == ["api", "-X", "POST"]), n - 40)   # one claim
         self.assertIn("def term (x : Spec.MaxSpec) : False := sorry", (self.dir / "Contrib" / f"P{n}.lean").read_text())
+        # It looked for a refutation and found none: the pull request says so before it is closed.
+        asked = self.asked()
+        note = ["api", "-X", "PATCH", f"repos/someone/project/pulls/{n}", "-f",
+                "body=Claims: an interface\n\nNot refuted: Spec.MaxSpec", "--silent"]
+        close = ["api", "-X", "PATCH", f"repos/someone/project/pulls/{n}", "-f", "state=closed", "--silent"]
+        self.assertTrue(done[0]["looked"])
+        self.assertLess(asked.index(note), asked.index(close))
         said = [l for l in self.said if l.startswith(f"P{n} ")]
         self.assertEqual([l.split(": ", 1)[1].split(",")[0] for l in said if "running" in l], ["plan", "refute"])
         with self.assertRaises(ShellError):
@@ -150,8 +157,14 @@ class Worker(unittest.TestCase):
         self.assertEqual(worker.candidates(s, "plan"), ["C", "D", "A", "B"])
         self.assertEqual(worker.candidates(s, "plan", attention=True), ["A", "B"])
         self.assertEqual(worker.candidates(s, only=["B", "Z"]), ["B"])             # asked for by name
-        # A refuter can be sent to what follows from an interface, which nothing needs solved.
+        # A refuter takes the state's list of where to look: the most doubtful first, and
+        # where the doubt comes from something that follows from an entry, that instead.
+        s["doubtful"] = [{"iface": "D", "target": "N"}, {"iface": "A", "target": "A"}, {"iface": "C", "target": "N"}]
         s["interfaces"] += [{"name": "N", "score": None, "state": "idle"}, {"name": "M", "score": None, "state": "solved"}]
+        self.assertEqual(worker.candidates(s, "refute"), ["N", "A"])
+        self.assertEqual(worker.candidates(s, "refute", attention=True), ["A", "B"])
+        self.assertEqual(worker.candidates(s, "plan"), ["C", "D", "A", "B"])
+        # A refuter can be sent to what follows from an interface, which nothing needs solved.
         self.assertEqual(worker.candidates(s, "refute", only=["N", "M", "Z"]), ["N"])
         self.assertEqual(worker.candidates(s, "fill", only=["N"]), [])
 

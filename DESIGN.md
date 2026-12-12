@@ -1284,22 +1284,63 @@ the same for a one-line lemma and a hard theorem unless a maintainer says
 otherwise. A sum over a plan's requirements counts a requirement shared by
 two branches twice.
 
-**The disproof side.** The graph is an AND/OR graph, and proof number
-search keeps two numbers per node. The second, the disproof number, would
-here be the least work to refute an interface. Its two rules fare
+**Doubt: the second number.** The graph is an AND/OR graph, and proof
+number search keeps two numbers per node. The second, the disproof number,
+is here the least work to refute an interface. Its two rules fare
 differently. At a plan the rule holds: one refuted requirement kills the
 plan. At an interface it does not: refuting every plan for it refutes
 nothing (§5.2), so the number cannot be summed over the plans. What does
-carry a refutation to an interface is a necessary condition of it, and
-those are in the graph. So a number can be defined (the least of refuting
-the interface directly and of refuting any one thing that follows from
-it), and is a heuristic like the first: it speaks only of the ways found
-so far. It is not built. With every direct refutation priced the same it
-would order nothing; it needs some record of doubt per interface, such as
-an estimate or the fact that a refuter looked and found nothing. Until
-then the order among the requirements of one plan carries no information
-beyond claims, and where to send a refuter is read off dropped claims
-(§8.5).
+carry a refutation to an interface is something that follows from it, and
+those steps are in the graph. So the number is defined along them, and
+called the *doubt number* because it is a guess: it speaks only of the
+ways found so far. Small means doubtful.
+
+- A refuted interface has 0, a solved one has none.
+- Otherwise it is the least of refuting the interface directly and, for
+  each merged contribution that needs it for some other interface R, of
+  refuting R and solving the rest of what that contribution needs (the
+  doubt number of R plus the proof numbers of the rest). That is
+  `refuted_back` of §13.3 read as a cost. It makes doubt pass down a plan:
+  if R is doubtful, so is what R was to be solved from.
+- Refuting directly is priced from what is recorded. With nothing known it
+  is 3. Each contributor who looked for a refutation and found none adds
+  one; each claim that came to nothing takes one off; it is at least 1. A
+  table `[doubts]` in `rave.toml` replaces the figure for an interface,
+  as `[estimates]` does for the work to solve one.
+
+It is used in two places, and moves no proof number, no score and nothing
+the gate or the status reads.
+
+*The list for refuters* (`doubtful` in the state): the work list with the
+most doubtful first, and among equals first the entry whose refutation
+would spare the most work, counted as what the live plans that need it
+still need beside it. Each entry names where to look: the interface
+itself, or, where its number comes through steps, the interface at the
+end of them whose direct refutation the number counts on. That one may be
+on no work list, since nothing needs it solved. A worker on the task of
+refuting takes this list (§8.5).
+
+*A tie in the work list*: among entries with the same score and the same
+number of claims, the less doubtful comes first. Search on a game tree
+goes to the most doubtful child of an AND node first, because one test
+there settles the child either way. Here a solver cannot settle a false
+interface, it can only fail on it. So the doubtful one goes first on the
+refuters' list, and solvers start where their work is least likely to be
+for nothing.
+
+A look that found nothing is recorded where everything else is: the pull
+request. A worker that gives up on refuting adds the line `Not refuted:
+<interface>` to its pull request's description before closing it, and the
+project's job reads that line off the open pull requests and the hundred
+closed last, and puts `looked` in the ledger once per pull request and
+interface. Looks are counted by account, so one contributor looking twice
+counts once. Like a claim it is text anyone can write, and a quick look
+counts as much as a thorough one; what it can do is move an interface
+down the refuters' list and up among equals on the work list. A
+maintainer who knows better writes the figure in `[doubts]`.
+
+Checked on generated projects (§13.3) and in cases one can read
+(`tests/test_rank.py`).
 
 **Both ways of working then read one list.** A person or agent choosing
 for itself reads the ranked work list in the state document. A donated
@@ -1341,9 +1382,13 @@ gate accepts and the status does not need.
 
 **Tasks.** `--task fill` (the default) asks for a term of the interface.
 `--task plan` asks for a split into smaller interfaces the agent
-declares, and `--task refute` for a term of `<interface> → False`. Given
-more than once, the next task is tried under the same claim when the one
-before came to nothing.
+declares, and `--task refute` for a term of `<interface> → False`, or
+for something that follows from the interface and can be refuted more
+easily (§5.2). Given more than once, the next task is tried under the
+same claim when the one before came to nothing. A worker whose task is
+to refute takes the list for refuters instead of the work list (§8.4),
+and when it finds nothing says so on its pull request, which raises the
+interface's doubt number.
 
 **What needs a second look.** The state says, per interface, what was
 tried before (`tried`): the pull requests that claimed it and are neither
@@ -1386,6 +1431,44 @@ command could not do from the sandbox this ran in. Not run: several
 workers at once, a second round after a refusal with a real agent, and
 the maintainer's loop on a real list (the tests script all three).
 
+### 8.6 The base layer, and steering
+
+Coordination has two layers, and the first has to work alone.
+
+**The base layer needs no agent and no model on the maintainers' side.**
+The state, the claims, both numbers, the work list, the list for refuters
+and the list for a second look are functions of three things: main, the
+ledger, and the pull requests. The core computes them, the same way every
+time, in the project's job on each event. A project whose maintainers
+write the roots and then do nothing still has a ranked list that workers
+spread over, refuters sent to where claims were dropped, and a refutation
+that takes the plans built on it off the list.
+
+**Steering is optional and goes on top**, through two channels that are
+ordinary data. Neither can change what is solved, refuted or open; it
+changes the order in which things are tried.
+
+| | base, computed | steering |
+|---|---|---|
+| order of the work | proof numbers; a claim as a penalty | `[estimates]` |
+| where refuters look | doubt numbers from dropped claims and looks | `[doubts]` |
+| what needs a second look | dropped claims against a threshold | `attention_after`; the maintainer's loop (§8.5) |
+| how work is split | the plans contributors send | plans from the maintainer's loop |
+| how long a claim stands, what it costs | 72 hours, 1 | `claim_ttl_hours`, `claim_penalty` |
+
+The first channel is the tables in `rave.toml`, on main, changed by
+whoever may push to main. A maintainer can write them by hand, or run an
+agent that reads the state and the interfaces and proposes figures: the
+tables are the whole interface such an agent needs, and none is built.
+The second channel is contributions (plans, refutations, things that
+follow from an interface), which a maintainer's agent sends through the
+gate like anyone's.
+
+The rule for what goes where: anything a project cannot do without is in
+the base layer and is computed; anything that takes judgement is a figure
+or a contribution someone may supply, with a computed default when nobody
+does.
+
 ## 9. Ledger: credit and audit
 
 Git history of main shows what merged. It does not show what was rejected,
@@ -1413,6 +1496,7 @@ altered record shows. By kind:
 | `contribution_rejected` | reason class (scope, banned token, compile, type shape, axioms, tests, timeout, strong check), file hash |
 | `pr_opened` | file hashes at open |
 | `claim`, `claim_expired` | the pull request and its account, the interface, when the pull request was last touched |
+| `looked` | the pull request and its account, the interface it says it looked for a refutation of and found none (§8.4) |
 | `verified` | the terms covered, tool versions |
 | `excised` | what was asked for, every pull request removed and its account, the paths, the reason |
 | `broken` | a merged pull request first seen not to build: its modules, the commit, the broken pull requests it imports, the end of the build log (§6.8) |
@@ -1628,6 +1712,15 @@ asked for):
   project's bot; a plan's starting files; existing files not overwritten;
   the clone's branches, HEAD and index unchanged; and what is refused
   outright. Against a real hosting service: §6.7.
+- The doubt number (§8.4), in cases one can read (`tests/test_rank.py`):
+  nothing recorded; dropped claims and a look that found nothing, and the
+  two lists they reorder; a maintainer's figure; doubt passing down a
+  plan and along what follows from an interface, with where to look; a
+  refutation that needs something solved. In the published state
+  (`tests/test_blueprint.py`): looks read off open and closed pull
+  requests, one contributor counted once, a closed pull request claiming
+  nothing, the ledger entries, `[doubts]`, and that none of it changes
+  what is open or how much work is left.
 - A worker's loop (`tests/test_worker.py`, §8.5), with a script for an
   agent and the same stand-in for the hosting service: the first three
   entries of the list taken in its order; a plan sent where the agent
@@ -1859,7 +1952,22 @@ Ranking (§8.4):
 - a plan that requires what it provides changes neither the work list nor
   any number, whatever else it requires.
 
-The last was false of the first two versions of the ranking, and
+Doubt (§8.4):
+
+- a refuted interface has doubt number 0 and a solved one none; any other
+  has one of at least 1 and at most the work to refute it directly;
+- each doubt number is the least of refuting directly and of each step, at
+  those numbers;
+- looks that found nothing only raise doubt numbers, and dropped claims
+  only lower them;
+- what is recorded of doubt moves no proof number;
+- the list for refuters is the work list in another order, and is in
+  order;
+- where an entry says to look is the entry's interface, or one that is
+  neither solved nor refuted, whose number is that of refuting it
+  directly and no more than the entry's.
+
+The last of the ranking statements was false of the first two versions of the ranking, and
 generated projects showed it: taking every interface without a number for
 a leaf also made leaves of those that only waited for a circle, and
 taking those on any circle did the same when the plan required an
@@ -1960,8 +2068,8 @@ the Lean kernel and compiler, the strong-tier tools, GitHub.
    of a test repository. Open: forks, dependencies, and a main that does
    not build (§12, item 14).
 4. **The state of the project, published** (§8.1), with claims (§8.2),
-   the contributor's commands (§8.3), the ranking (§8.4), and the worker
-   with the maintainer's loop (§8.5). Built. Contributions from hole-style
+   the contributor's commands (§8.3), the ranking and the doubt number
+   (§8.4), and the worker with the maintainer's loop (§8.5). Built. Contributions from hole-style
    files, with `vibe` as the first client, when a party needs them.
 5. **Orchestrator adapter**: an open interface as the root goal of a private
    swarm. A swarm that can be started by a shell command is a worker's
