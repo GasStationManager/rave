@@ -11,6 +11,7 @@ import signal
 import stat
 import subprocess
 import tempfile
+import time
 import tomllib
 from pathlib import Path
 
@@ -225,29 +226,46 @@ def link_tree(src: Path, dest: Path) -> None:
         shutil.copytree(src, dest, symlinks=True)
 
 
+# How many modules one run of the probe reads. The probe keeps what it has
+# loaded until it ends (about 150 MB a module over a specification of a few
+# thousand lines): 93 modules in one run took 13.9 GB.
+PROBE_BATCH = 8
+
+
 def probe(path: str, modules: list[str], config: dict, timeout: float = 900) -> list[dict]:
     """What the compiled modules found on the search path `path` contain, as
     the trusted probe reads them. The probe is run as it is, not through the
     build tool of the tree it reads, and can write nowhere. It must answer
     for each module asked about, once and in order, and end well: anything
-    else is a failure to observe, never an observation."""
+    else is a failure to observe, never an observation. The modules are read
+    `PROBE_BATCH` to a run, each run answering for exactly its own; `timeout`
+    bounds all the runs together."""
     if not modules:
         return []
     allowed = core({"op": "config", "config": config})["extensions"]
+    deadline = time.monotonic() + timeout
+    probes: list[dict] = []
     with tempfile.NamedTemporaryFile("w", suffix=".txt") as f:
         f.write("\n".join(allowed) + "\n")
         f.flush()
-        cmd = [str(bin_dir() / "rave-probe"), "--extensions", f.name, *modules]
-        rc, out, err = run_confined(cmd, HERE, timeout, env={"LEAN_PATH": path}, split=True,
-                                    readable=[Path(f.name), *map(Path, filter(None, path.split(os.pathsep)))])
-    if rc != 0:
-        raise ShellError(f"the probe failed ({rc}):\n{(err or out)[-2000:]}")
-    try:
-        probes = [json.loads(line) for line in out.splitlines()]
-    except json.JSONDecodeError:
-        raise ShellError(f"the probe's answer cannot be read:\n{out[-2000:]}")
-    if [p.get("module") if isinstance(p, dict) else None for p in probes] != modules:
-        raise ShellError("the probe did not answer for exactly the modules it was asked about")
+        readable = [Path(f.name), *map(Path, filter(None, path.split(os.pathsep)))]
+        for i in range(0, len(modules), PROBE_BATCH):
+            batch = modules[i:i + PROBE_BATCH]
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise ShellError("the probe failed (timeout): out of time before every module was read")
+            cmd = [str(bin_dir() / "rave-probe"), "--extensions", f.name, *batch]
+            rc, out, err = run_confined(cmd, HERE, left, env={"LEAN_PATH": path}, split=True,
+                                        readable=readable)
+            if rc != 0:
+                raise ShellError(f"the probe failed ({rc}):\n{(err or out)[-2000:]}")
+            try:
+                answers = [json.loads(line) for line in out.splitlines()]
+            except json.JSONDecodeError:
+                raise ShellError(f"the probe's answer cannot be read:\n{out[-2000:]}")
+            if [p.get("module") if isinstance(p, dict) else None for p in answers] != batch:
+                raise ShellError("the probe did not answer for exactly the modules it was asked about")
+            probes += answers
     return probes
 
 
