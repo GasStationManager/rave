@@ -257,6 +257,21 @@ class Probe(unittest.TestCase):
             with self.subTest(name), self.assertRaises(shell.ShellError):
                 self.ask(script, ["A", "B"], timeout=3)
 
+    def test_many_modules_are_read_a_few_to_a_run(self):
+        # One run of the probe keeps every module it read: a plan of 93
+        # interfaces took 13.9 GB. Each run answers for at most PROBE_BATCH
+        # modules, and the answers come back for all of them, in order.
+        mods = [f"M{i}" for i in range(2 * shell.PROBE_BATCH + 3)]
+        counting = 'for m in "$@"; do echo "{\\"module\\": \\"$m\\", \\"found\\": true, \\"run\\": $#}"; done'
+        got = self.ask(counting, mods)
+        self.assertEqual([p["module"] for p in got], mods)
+        self.assertEqual(max(p["run"] for p in got), shell.PROBE_BATCH)
+        self.assertEqual(got[-1]["run"], 3)
+        # A run that goes wrong is a failure of the whole question.
+        late = 'for m in "$@"; do [ "$m" = M9 ] && exit 3; echo "{\\"module\\": \\"$m\\", \\"found\\": true}"; done'
+        with self.assertRaises(shell.ShellError):
+            self.ask(late, mods)
+
     def test_an_export_that_leaves_more_than_its_files_is_refused(self):
         # The exporter reads files a build wrote. If that got the better of
         # it, it must not be able to aim a later write of the bot's.
