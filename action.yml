@@ -117,10 +117,30 @@ runs:
             echo "::warning::rave: the open pull requests could not be read (the token needs pull-requests: read); the state will say that claims were not read"
           }
 
+    # An event's payload is a snapshot, and two events close together can
+    # each carry the other's old state: a push and a marking ready five
+    # seconds apart gave one run "a draft" and the other the commit before
+    # the push, so that neither gated. What is gated is the pull request as
+    # it is when the job runs. (Not for a job that names a pull request
+    # other than the event's.)
+    - name: The pull request now
+      id: now
+      if: inputs.command == 'gate' && github.event.pull_request.number && format('{0}', github.event.pull_request.number) == inputs.pr
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        PR: ${{ inputs.pr }}
+      run: |
+        gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '"state=\(.state)", "draft=\(.draft)"' >> "$GITHUB_OUTPUT" \
+          || echo "::warning::rave: pull request $PR could not be read; it is gated as the event describes it"
+
     - name: Run
       id: run
       shell: bash
       env:
+        NOW_STATE: ${{ steps.now.outputs.state }}
+        NOW_DRAFT: ${{ steps.now.outputs.draft }}
+        SINCE: ${{ steps.now.outputs.state && github.run_attempt == 1 && github.event.pull_request.updated_at || '' }}   # a job run again by hand gates again
         COMMAND: ${{ inputs.command }}
         HUB: ${{ inputs.hub }}
         PR: ${{ inputs.pr }}
@@ -141,12 +161,28 @@ runs:
         case "$COMMAND" in
           gate)
             git -C "$HUB" fetch -q origin "+refs/pull/$PR/head:refs/rave/pr/$PR" || exit 2
-            if [ "$(git -C "$HUB" rev-parse "refs/rave/pr/$PR")" != "$HEAD" ]; then
-              echo "::notice::pull request $PR has moved past $HEAD; the run for its newer commit decides"
+            there=$(git -C "$HUB" rev-parse "refs/rave/pr/$PR")
+            if [ -z "$NOW_STATE" ]; then
+              # Not read from the service: the commit named is the one to gate.
+              if [ "$there" != "$HEAD" ]; then
+                echo "::notice::pull request $PR has moved past $HEAD; the run for its newer commit decides"
+                exit 0
+              fi
+            elif [ "$NOW_STATE" != open ] || [ "$NOW_DRAFT" != false ]; then
+              echo "::notice::pull request $PR is ${NOW_STATE/open/a draft} now: not gated"
+              exit 0
+            elif [ "$there" != "$HEAD" ]; then
+              # Whether the run for the newer commit gates cannot be known here (it may have
+              # been told "a draft"). This one does; if both do, the ledger answers the second.
+              echo "::notice::pull request $PR has moved past $HEAD since the event; gating its head now, $there"
+              HEAD=$there
+            fi
+            python3 -m rave submit "${bot[@]}" --pr "$PR" --author "$AUTHOR" --head "$HEAD" ${SINCE:+--since "$SINCE"} --json > "$out"; rc=$?
+            decision=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["decision"])' "$out" 2>/dev/null || echo error)
+            if [ "$decision" = answered ]; then
+              echo "::notice::pull request $PR at $HEAD: $(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print("ledger entry %s answers this already (%s)" % (r["by"], r["was"]))' "$out")"
               exit 0
             fi
-            python3 -m rave submit "${bot[@]}" --pr "$PR" --author "$AUTHOR" --head "$HEAD" --json > "$out"; rc=$?
-            decision=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["decision"])' "$out" 2>/dev/null || echo error)
             ;;
           link)
             python3 -m rave link "${bot[@]}" --root "$ROOT" --level "$LEVEL" | tee -a "$GITHUB_STEP_SUMMARY"; rc=${PIPESTATUS[0]}

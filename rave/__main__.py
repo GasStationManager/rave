@@ -80,6 +80,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--pr", type=int, required=True)
     p.add_argument("--head", required=True)
     p.add_argument("--dry-run", action="store_true", help="gate only")
+    p.add_argument("--since", metavar="TIME", help="the time of the event that asks for this; if the ledger "
+                                                   "has this commit merged, or judged on this main after "
+                                                   "that time, nothing is done")
     p.add_argument("--author", help="whose pull request it is, where the hosting service "
                                     "hands out the numbers")
     p = bot_cmd("status", "what is solved, open, refuted")
@@ -207,8 +210,10 @@ def run(a: argparse.Namespace, bot: Bot) -> int:
     elif a.cmd == "submit":
         if a.author:
             bot.open_pr(a.author, a.pr)
-        out = bot.submit(a.pr, a.head, dry_run=a.dry_run)
+        out = bot.submit(a.pr, a.head, dry_run=a.dry_run, since=a.since)
         text = out["decision"] + (f": {out['code']} {out['detail']}" if out["decision"] == "refuse" else "")
+        if out["decision"] == "answered":
+            text = f"answered already by ledger entry {out['by']} ({out['was']}): nothing done"
         if out.get("commit"):
             text += f"\nmerged as {out['commit'][:12]}"
     elif a.cmd == "status":
@@ -240,7 +245,7 @@ def run(a: argparse.Namespace, bot: Bot) -> int:
         text = "removed: " + (", ".join(f"P{i}" for i in out["removed"]) or "nothing")
     print(json.dumps(out, indent=2) if a.json else text)
     if a.cmd == "submit":
-        return 0 if out["decision"] == "accept" else 1
+        return 0 if out["decision"] in ("accept", "answered") else 1
     if a.cmd in ("link", "program"):
         return 0 if out["ok"] else 1
     return 0

@@ -455,7 +455,8 @@ def write(s: dict, dir: Path) -> None:
         (dir / name).write_text(text)
 
 
-def publish(hub: Hub, s: dict, ref: str = "refs/heads/rave-state", attempts: int = 5) -> str | None:
+def publish(hub: Hub, s: dict, ref: str = "refs/heads/rave-state", attempts: int = 5,
+            main: str = "refs/heads/main") -> str | None:
     """Put the state on a branch of its own, which holds only these files
     and shares no history with main. The branch is moved only forward along
     main: a state for a main that the branch's state already includes is not
@@ -471,14 +472,27 @@ def publish(hub: Hub, s: dict, ref: str = "refs/heads/rave-state", attempts: int
                 old = json.loads(held.get("state.json", b"{}")).get("main")
             except ValueError:
                 old = None
-            if old and old != s["main"] and hub.git("merge-base", "--is-ancestor", s["main"], old,
-                                                    check=False).returncode == 0:
+            if old and old != s["main"] and _includes(hub, old, s["main"], main):
                 return None
         tree = hub.edit_tree(None, files, [])
         commit = hub.commit_tree(tree, [tip] if tip else [], f"state of {s['main'][:12]}")
         if hub.cas(ref, commit, tip or _absent(hub)):
             return commit
     raise ShellError(f"the state could not be put on {ref} in {attempts} attempts")
+
+
+def _includes(hub: Hub, newer: str, older: str, main: str) -> bool:
+    """Whether the commit `newer` has `older` in its history. `newer` was
+    read off the published state, and is a main this clone may not have
+    seen: a job that started before a merge reads the state another job
+    wrote after it. Git answers "unknown commit" then, which must not be
+    taken for "not newer", so main is fetched and git is asked again."""
+    asked = lambda: hub.git("merge-base", "--is-ancestor", older, newer, check=False).returncode
+    rc = asked()
+    if rc not in (0, 1) and hasattr(hub, "remote"):
+        hub.git("fetch", "--quiet", "--no-tags", hub.remote, f"+{main}:refs/rave/main-now", check=False)
+        rc = asked()
+    return rc == 0
 
 
 def _fetch(hub: Hub, ref: str) -> bool:

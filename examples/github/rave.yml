@@ -42,6 +42,8 @@ permissions:
 # side by side: main moves only by a push that names the main a job checked.
 # The runs that only write the state again are a group of their own, so that
 # one of them never takes the place of a gate that is waiting.
+# Which job runs is chosen from the event, which is a snapshot; the gate's job
+# then reads the pull request as it is and gates its head if it is ready.
 concurrency:
   group: >-
     rave-${{ github.event_name != 'pull_request_target' && 'by-hand'

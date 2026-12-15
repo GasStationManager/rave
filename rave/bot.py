@@ -262,10 +262,33 @@ class Bot:
         }
         return request, tree
 
-    def submit(self, pr: int, head: str, dry_run: bool = False) -> dict:
+    def answered(self, pr: int, head: str, main: str, since: str) -> dict | None:
+        """The ledger entry that already answers an event of time `since`
+        asking for `head` to be gated as `pr`: this head was merged; or it
+        was judged on this main after the event, and nothing the judgement
+        read has changed. Two events of one pull request can each start a
+        job that ends up at the same head (a push and a marking ready close
+        together); the second job has nothing left to decide."""
+        at = lambda t: datetime.fromisoformat(t.replace("Z", "+00:00"))
+        for e in reversed(self.ledger()):
+            if e.get("pr") != pr or e.get("head") != head:
+                continue
+            if e["event"] == "merged":
+                return e
+            if e["event"] == "gate" and not e.get("dry_run") and e.get("base") == main and at(e["time"]) >= at(since):
+                return e
+        return None
+
+    def submit(self, pr: int, head: str, dry_run: bool = False, since: str | None = None) -> dict:
         """Gate `head` as pull request `pr` and, if accepted, merge exactly
-        the tree that was checked."""
+        the tree that was checked. With `since`, the time of the event that
+        asks for it, nothing is done if the ledger answers it already."""
         head = self.hub.rev(head)
+        if since and not dry_run:
+            e = self.answered(pr, head, self.hub.rev(self.main), since)
+            if e:
+                return {"pr": pr, "head": head, "decision": "answered", "by": e["seq"], "event": e["event"],
+                        "was": (e.get("decision") or {}).get("decision") if e["event"] == "gate" else "accept"}
         while True:
             main = self.hub.rev(self.main)
             shell.check_toolchain(self.hub, main)

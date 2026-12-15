@@ -1097,7 +1097,10 @@ on a branch of the repository that holds nothing else (`rave-state`):
 A state is shown by a mark and a word as well as a colour. The same main
 gives the same three files, so a job that finds them there writes nothing.
 The branch shares no history with main and is only moved forward along
-main: a job that read an older main does not put it back. The gate's
+main: a job that read an older main does not put it back. Such a job's
+clone may not hold the newer main at all (it started before the merge),
+and "unknown commit" is then not taken for "not newer": main is fetched
+and the question asked again. The gate's
 comment on a pull request links to it. Run on the test repository of
 §6.7: a pull request with a plan and the interface it needs was merged,
 and the same job put the three files on the branch, with that interface
@@ -1156,6 +1159,22 @@ ready arrived in the same second and shared a concurrency group, in which
 a newer run takes the place of one still waiting. Had the one waiting been
 the gate's, the pull request would not have been gated. The runs that only
 write the state are now a group of their own.
+
+**An event is a snapshot, and the gate does not decide from it.** On the
+first project of some size, a fill was pushed and marked ready five
+seconds later, which is the order `send` produces. The run for the push
+had been told "a draft" and did not gate; the run for the marking ready
+had been told the commit before the push, found the pull request moved
+on, and left the decision to the run for the newer commit. Nothing
+decided. So the gate's job now asks the service what the pull request is
+when the job runs: closed or a draft, it is not gated; ready, its head as
+it is then is gated, whichever commit the event named. Two jobs can then
+end up at the same commit (a push while an earlier job was starting). Jobs
+of one pull request run one at a time, and the second finds its answer in
+the ledger: the commit is merged, or it was judged on the same main after
+the second job's event, so nothing that judgement read has changed. It
+does nothing and says so. An event later than the judgement (marked ready
+again), a moved main, and a job run again by hand all gate again.
 
 Duplicates (a second fill of a solved interface) are accepted by default,
 because alternatives are useful at link time. A project can turn this off.
