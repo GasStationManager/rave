@@ -32,6 +32,16 @@ def bin_dir() -> Path:
     return Path(os.environ.get("RAVE_BIN", HERE / ".lake" / "build" / "bin"))
 
 
+def tool(name: str) -> Path:
+    """One of rave's own programs. They are built, not shipped."""
+    exe = bin_dir() / name
+    if not exe.is_file():
+        how = (f"RAVE_BIN is {bin_dir()}, and {name} is not there" if os.environ.get("RAVE_BIN") else
+               f"run `lake build` in {HERE} (or set RAVE_BIN to where its programs are)")
+        raise ShellError(f"rave is not built: {how}")
+    return exe
+
+
 def tool_env() -> dict:
     env = dict(os.environ)
     elan = Path.home() / ".elan" / "bin"
@@ -42,8 +52,7 @@ def tool_env() -> dict:
 
 def core(request: dict) -> dict:
     """Ask the core. One request, one reply."""
-    exe = bin_dir() / "rave-core"
-    r = subprocess.run([str(exe)], input=json.dumps(request), capture_output=True, text=True)
+    r = subprocess.run([str(tool("rave-core"))], input=json.dumps(request), capture_output=True, text=True)
     if r.returncode != 0:
         raise ShellError(f"rave-core: {r.stderr.strip()}")
     return json.loads(r.stdout)
@@ -254,7 +263,7 @@ def probe(path: str, modules: list[str], config: dict, timeout: float = 900) -> 
             left = deadline - time.monotonic()
             if left <= 0:
                 raise ShellError("the probe failed (timeout): out of time before every module was read")
-            cmd = [str(bin_dir() / "rave-probe"), "--extensions", f.name, *batch]
+            cmd = [str(tool("rave-probe")), "--extensions", f.name, *batch]
             rc, out, err = run_confined(cmd, HERE, left, env={"LEAN_PATH": path}, split=True,
                                         readable=readable)
             if rc != 0:
@@ -426,7 +435,7 @@ def uses(export: Path, term: str, timeout: float = 900) -> list[int]:
     """The contributions whose terms `term` depends on in the export, through
     any number of steps: read off the text the judge is given, by trusted
     code that only reads."""
-    cmd = [str(bin_dir() / "rave-gen"), "uses", "--export", str(export), "--root", term]
+    cmd = [str(tool("rave-gen")), "uses", "--export", str(export), "--root", term]
     rc, out, err = run_confined(cmd, HERE, timeout, readable=[export], split=True)
     lines = [l for l in out.splitlines() if l.startswith("{")]
     reply = json.loads(lines[-1]) if lines else {}
@@ -451,7 +460,7 @@ def export_root(dir: Path, module: str, term: str, out: Path, timeout: float = 9
     the judge and the generator read. This loads files a build that ran
     contributed code wrote, so it is confined and its output is only text."""
     out.mkdir(parents=True, exist_ok=True)
-    cmd = [str(bin_dir() / "rave-export"), module, term, str(out / "main.export"),
+    cmd = [str(tool("rave-export")), module, term, str(out / "main.export"),
            str(out / "twins.export"), str(out / "hints.json"), *CONTRIBUTED]
     rc, log = run_confined(cmd, dir, timeout, writable=[out], readable=tree_reads(dir, deps),
                            env={"LEAN_PATH": lean_path(dir, deps)})
@@ -486,7 +495,7 @@ def generate(tdir: Path, out: Path, imports: list[str], term: str, root: str, ru
     if not ok:
         return {"ok": False, "reason": "the trusted modules do not build", "detail": log[-2000:]}
     c = out / "program.c"
-    cmd = [str(bin_dir() / "rave-gen"), "--export", str(out / "main.export"),
+    cmd = [str(tool("rave-gen")), "--export", str(out / "main.export"),
            "--twins", str(out / "twins.export"), "--hints", str(out / "hints.json"),
            "--root", term, "--type", root, "--run", run, "--module", module, "--c", str(c)]
     for m in imports:

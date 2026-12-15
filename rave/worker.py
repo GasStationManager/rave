@@ -140,7 +140,8 @@ def attempt(clone: Clone, s: dict, iface: str, agent: str, tasks: list[str] = ("
                 sent = clone.send(n, unchecked=True)
                 m = result.get("manifest") or {}
                 kind = "refutation" if m.get("provides") == BOTTOM else "plan" if m.get("requires") else "fill"
-                return {**out, "outcome": "sent", "ready": sent["ready"], "kind": kind, "manifest": m}
+                return {**out, "outcome": "sent", "ready": sent["ready"], "kind": kind, "manifest": m,
+                        **({"ready_error": sent["ready_error"]} if "ready_error" in sent else {})}
             feedback = (f"{result.get('code', '')} {result.get('detail', '')}\n"
                         + ((result.get("build") or {}).get("log_tail") or ""))
             log(f"P{n} {iface}: refused here, {result.get('code', '')}")
@@ -192,7 +193,8 @@ def show(done: list[dict]) -> str:
         if d["outcome"] == "sent":
             lines.append(f"P{d['pr']} {d['interface']}: a {d['kind']} sent after "
                          f"{d['rounds']} round{'s' if d['rounds'] != 1 else ''}"
-                         + ("" if d["ready"] else "; NOT marked ready for review, do that by hand"))
+                         + ("" if d["ready"] else f"; NOT marked ready for review ({d.get('ready_error') or 'no reason given'}): "
+                            "the gate has not been asked yet, mark it ready on its page"))
         else:
             lines.append(f"P{d['pr']} {d['interface']}: given up after {d['rounds']} rounds ({d.get('code')}); "
                          + ("the claim is released" if d["released"] else "the pull request could NOT be closed"))

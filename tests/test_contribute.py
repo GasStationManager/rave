@@ -10,11 +10,12 @@ import stat
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from support import make_project
 from sources import GOOD_TERM, pos
-from rave import blueprint
+from rave import blueprint, shell
 from rave.__main__ import main as rave
 from rave.contribute import Clone
 from rave.shell import ShellError
@@ -29,10 +30,16 @@ if sys.argv[1:4] == ["api", "-X", "POST"] and sys.argv[4].endswith("/pulls"):
     print(40 + sum(1 for c in calls if c[:3] == ["api", "-X", "POST"]))
 elif sys.argv[1:4] == ["api", "-X", "PATCH"]:
     pass
+elif sys.argv[1] == "api" and any("/pulls?" in a for a in sys.argv):
+    if "FAKE_GH_PULLS" not in os.environ:          # the list of pull requests
+        sys.exit("gh: Resource not accessible by integration (HTTP 403)")
+    if any("state=open" in a for a in sys.argv):
+        print(open(os.environ["FAKE_GH_PULLS"]).read(), end="")
 elif sys.argv[1] == "api" and sys.argv[2].startswith("repos/") and "--jq" in sys.argv:
     print("Claims: an interface")                  # a pull request's description
 elif sys.argv[1:3] == ["pr", "ready"]:
-    sys.exit(int(os.environ.get("FAKE_GH_READY", "0")))
+    if os.environ.get("FAKE_GH_READY", "0") != "0":
+        sys.exit("GraphQL: this endpoint is not available here")
 else:
     sys.exit(1)
 """
@@ -86,6 +93,22 @@ class Contribute(unittest.TestCase):
             self.assertIn(name, text)
         self.assertIn("ROOT: a positive number", text)
         self.assertIn("declared in Spec/Pos.lean", text)
+        # Worked out here, the state has the claims only if the pull requests can be listed.
+        # If they cannot, that is said, with the reason and where claims are to be seen.
+        self.assertIn("CLAIMS WERE NOT READ: `gh` could not list the pull requests of someone/project: "
+                      "gh: Resource not accessible by integration (HTTP 403)", text)
+        self.assertIn("rave-state", text)
+        (self.tmp / "pulls.jsonl").write_text(json.dumps(
+            {"number": 7, "user": "erin", "title": "", "body": "Claims: Spec.MaxSpec", "draft": True,
+             "updated_at": "2100-01-01T00:00:00Z", "state": "open"}) + "\n")
+        os.environ["FAKE_GH_PULLS"] = str(self.tmp / "pulls.jsonl")
+        try:
+            rc, text = self.run_cli("work")
+        finally:
+            del os.environ["FAKE_GH_PULLS"]
+        self.assertEqual(rc, 0, text)
+        self.assertIn("claimed by #7 erin", text)
+        self.assertNotIn("NOT READ", text)
         # The state the project publishes is used when it is of the same main.
         s = blueprint.state(self.bot, "someone/project", pulls=[
             {"number": 9, "user": "dave", "title": "", "body": "Claims: Spec.Report", "draft": True,
@@ -193,9 +216,20 @@ class Contribute(unittest.TestCase):
         finally:
             del os.environ["FAKE_GH_READY"]
         self.assertEqual(rc, 1, text)
-        self.assertIn("NOT marked ready for review", text)
+        self.assertIn("NOT marked ready for review: GraphQL: this endpoint is not available here", text)
+        self.assertIn("gate has NOT been asked yet", text)
         with self.assertRaises(ShellError):
             Clone(self.tmp)    # not a clone
+        # rave itself not built: one line that says so and how to build it, and no traceback.
+        (self.tmp / "nothing").mkdir()
+        with unittest.mock.patch.dict(os.environ, {"RAVE_BIN": str(self.tmp / "nothing")}):
+            rc, text = self.run_cli("work", "--fresh")
+        self.assertEqual((rc, text.count("\n")), (2, 1), text)
+        self.assertIn("rave: rave is not built: RAVE_BIN is", text)
+        with unittest.mock.patch.dict(os.environ), unittest.mock.patch.object(shell, "HERE", self.tmp / "nothing"):
+            os.environ.pop("RAVE_BIN", None)
+            with self.assertRaisesRegex(ShellError, "rave is not built: run `lake build` in .*/nothing"):
+                shell.core({"op": "config", "config": {}})
 
 
 if __name__ == "__main__":

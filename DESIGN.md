@@ -1175,7 +1175,9 @@ because alternatives are useful at link time. A project can turn this off.
   - `work` prints what is open: each interface's comment, where it is
     declared, the plans tried, who has claimed it. It reads the published
     state if that is of the remote's main, and otherwise works the state out
-    in the clone.
+    in the clone, listing the project's pull requests itself for the claims.
+    If it cannot list them it says so, with the reason: a list without
+    claims looks like a list on which everything is free.
   - `claim <interface>` pushes a branch with nothing new on it, opens a
     draft pull request with the claiming line, and writes the file to start
     from, `Contrib/P<n>.lean`, with the import and the type in place. With
@@ -1185,7 +1187,9 @@ because alternatives are useful at link time. A project can turn this off.
     the remote's main, and prints the decision the project's gate would
     give. Nothing is sent.
   - `send` checks, pushes the files to the pull request's branch and marks
-    it ready for review, which is when the project's gate looks at it.
+    it ready for review, which is when the project's gate looks at it. If
+    it cannot mark it ready it prints what `gh` said, and that the gate has
+    not been asked yet.
 
   None of this is trusted by the project, and the gate decides as for any
   pull request. The clone's branches, index and checked-out files are not

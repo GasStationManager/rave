@@ -72,6 +72,7 @@ class Clone:
         self.hub = Hub(self.dir)
         remotes = self.hub.out("remote").split()
         self.project = project or ("upstream" if "upstream" in remotes else "origin")
+        self.unread: str | None = None       # why the state last read has no claims, if known
         self.to = to
         self.branch = branch
         self.private = (self.dir / self.hub.out("rev-parse", "--git-common-dir")).resolve() / "rave"
@@ -104,10 +105,16 @@ class Clone:
                 try:
                     s = json.loads(self.hub.read(self.hub.rev(STATE), "state.json"))
                     if s.get("schema") == blueprint.SCHEMA and s.get("main") == main:
+                        self.unread = None if s.get("claims") is not None else \
+                            "the project's own job could not read its pull requests"
                         return s
                 except (ValueError, ShellError):
                     pass
-        return blueprint.state(self.bot(), self.repository(self.project))
+        # Worked out here, the claims have to be read here too: they are on
+        # the project's pull requests, and nowhere in the repository.
+        project = self.repository(self.project)
+        pulls, self.unread = read_pulls(project)
+        return blueprint.state(self.bot(), project, pulls)
 
     def repository(self, remote: str) -> str | None:
         """owner/name of a remote on a hosting service, read off its address."""
@@ -272,8 +279,13 @@ class Clone:
             if r.returncode != 0:
                 raise ShellError(f"cannot push to {to}: {r.stderr.decode().strip()}")
         project = self.repository(self.project)
-        ready = project is not None and gh("pr", "ready", str(n), "--repo", project).returncode == 0
-        return {**result, "sent": True, "commit": commit, "branch": branch, "ready": ready}
+        if project is None:
+            why = f"the remote {self.project} is not at a hosting service this command knows"
+        else:
+            r = gh("pr", "ready", str(n), "--repo", project)
+            why = None if r.returncode == 0 else said(r) or f"`gh pr ready` ended with {r.returncode}"
+        return {**result, "sent": True, "commit": commit, "branch": branch, "ready": why is None,
+                **({} if why is None else {"ready_error": why})}
 
 
 def gh(*args: str) -> subprocess.CompletedProcess:
@@ -282,7 +294,34 @@ def gh(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["gh", *args], capture_output=True)
 
 
-def show_work(s: dict) -> str:
+def said(r: subprocess.CompletedProcess) -> str:
+    """What a command that failed said, on one line."""
+    text = (r.stderr or r.stdout or b"").decode(errors="replace")
+    return " ".join(text.split())[-500:]
+
+
+PULL = ".[] | {number, draft, title, body, user: .user.login, updated_at, state} | tojson"
+
+
+def read_pulls(project: str | None) -> tuple[list[dict] | None, str | None]:
+    """The project's pull requests as its own job reads them: the open ones,
+    and the hundred closed last. Or none, and why not."""
+    if project is None:
+        return None, "the project's remote is not at a hosting service this command knows"
+    pulls = []
+    for args in (["--paginate", f"repos/{project}/pulls?state=open&per_page=100"],
+                 [f"repos/{project}/pulls?state=closed&sort=updated&direction=desc&per_page=100"]):
+        r = gh("api", *args, "--jq", PULL)
+        if r.returncode != 0:
+            return None, f"`gh` could not list the pull requests of {project}: " + (said(r) or str(r.returncode))
+        try:
+            pulls += [json.loads(l) for l in r.stdout.decode().splitlines() if l.strip()]
+        except ValueError:
+            return None, f"`gh` listed the pull requests of {project} in a form that cannot be read"
+    return pulls, None
+
+
+def show_work(s: dict, unread: str | None = None) -> str:
     by_name = {i["name"]: i for i in s["interfaces"]}
     by_id = {k["id"]: k for k in s["contributions"]}
     lines = [f"main {s['main'][:12]}: {len(s['work'])} open"]
@@ -298,7 +337,9 @@ def show_work(s: dict) -> str:
         for c in i.get("claims", []):
             lines.append(f"  claimed by #{c['pr']} {c['author']}" + (" (lapsed)" if c["expired"] else ""))
     if s.get("claims") is None:
-        lines.append("\n(claims were not read for this state)")
+        lines.append("\nCLAIMS WERE NOT READ" + (f": {unread}" if unread else "") + ".\nAn interface above may "
+                     "be claimed already. Claims are the project's open draft pull requests with a line\n"
+                     "`Claims: <interface>`; the project's page on its branch rave-state lists them.")
     return "\n".join(lines)
 
 
@@ -329,6 +370,10 @@ def show_check(r: dict) -> str:
             lines.append("not sent")
         else:
             lines.append(f"pushed to {r['branch']}")
-            lines.append("marked ready for review: the project's gate decides now" if r["ready"] else
-                         "NOT marked ready for review: do that on the pull request, and the project's gate decides")
+            if r["ready"]:
+                lines.append("marked ready for review: the project's gate decides now")
+            else:
+                lines.append(f"NOT marked ready for review: {r.get('ready_error') or 'no reason given'}")
+                lines.append("The project's gate has NOT been asked yet: it reads a pull request once it is "
+                             "ready for review. Mark it ready on its page.")
     return "\n".join(lines)

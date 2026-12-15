@@ -110,8 +110,10 @@ not (DESIGN §6.7).
 
 `claim --needs A B` starts a plan instead: an interface file for each name
 and a `term` that takes them as arguments. `claim` and `send` use the `gh`
-command to open the pull request and to mark it ready. The clone's branches
-and index are left alone (DESIGN §8.3).
+command to open the pull request and to mark it ready. If `send` cannot
+mark it ready it says why; the gate reads a pull request only once it is
+ready, so mark it on its page then. The clone's branches and index are left
+alone (DESIGN §8.3).
 
 The work list is in the order to take it: what brings some root closest
 comes first, and an interface someone has claimed counts as more work, so
