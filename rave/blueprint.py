@@ -187,7 +187,6 @@ def state(bot, repository: str | None = None, pulls: list[dict] | None = None,
     after = said.get("attention_after")
     if isinstance(after, bool) or not isinstance(after, int) or after < 1:
         after = ATTENTION_AFTER
-    attention = None
     looked = None if pulls is None else looks(pulls, names)
     if claimed is not None:
         log = bot.ledger()
@@ -210,28 +209,7 @@ def state(bot, repository: str | None = None, pulls: list[dict] | None = None,
         for i in interfaces:
             i["tried"] = None
 
-    # The order to take the work in (the core's ranking): standing claims
-    # and estimates move it, and nothing else reads them.
-    standing = {i["name"]: sum(1 for cl in i["claims"] if not cl["expired"]) for i in interfaces}
-    tried = {i["name"]: i["tried"] for i in interfaces if i["tried"]}
-    ranked = core({"op": "rank", "roots": c["roots"], "contributions": cs, "level": "compiled",
-                   "estimates": sorted(estimates.items()), "penalty": penalty,
-                   "claims": sorted((n, k) for n, k in standing.items() if k),
-                   # What is recorded of doubt: a maintainer's figures, claims that came to
-                   # nothing, and contributors who looked for a refutation and found none.
-                   "doubts": sorted(doubts.items()),
-                   "dropped": sorted((n, len(x["dropped"])) for n, x in tried.items() if x["dropped"]),
-                   "looks": sorted((n, len(x["looked"])) for n, x in tried.items() if x["looked"])})
-    entries = {e["iface"]: (at_, e) for at_, e in enumerate(ranked["entries"], 1)}
-    for i in interfaces:
-        at_, e = entries.get(i["name"], (None, {}))
-        i.update(number=ranked["numbers"].get(i["name"]), rank=at_, direct=e.get("direct"),
-                 score=e.get("score"), via=e.get("via"),
-                 doubt=ranked["doubts"].get(i["name"]), doubt_direct=ranked["doubt_direct"].get(i["name"]))
-    work = [e["iface"] for e in ranked["entries"]]
-    if claimed is not None:
-        attention = [n for n in work
-                     if len(next(i for i in interfaces if i["name"] == n)["tried"]["dropped"]) >= after]
+    work, attention, doubtful = _rank(c["roots"], cs, interfaces, estimates, penalty, doubts, after)
 
     contributions = [{
         "id": k["id"], "author": bot.author_of(k["id"]),
@@ -253,7 +231,7 @@ def state(bot, repository: str | None = None, pulls: list[dict] | None = None,
         "interfaces": interfaces, "contributions": contributions, "work": work,
         "claims": claimed, "claim_ttl_hours": ttl, "claim_penalty": penalty, "estimates": estimates,
         "attention": attention, "attention_after": after,
-        "doubts": doubts, "doubtful": ranked["doubtful"], "looks": looked,
+        "doubts": doubts, "doubtful": doubtful, "looks": looked,
         "links": sorted(links, key=lambda l: l["revision"]),
         "broken": {"prs": c["broken"]["removed"], "modules": c["broken"]["modules"]},
         "unreadable": c["refused"], "alarm": at["compiled"]["alarm"],
@@ -348,6 +326,72 @@ def diagram(s: dict) -> str:
     note = ("\n\nThe project is too large for one diagram: this one shows the roots, the open "
             "interfaces and the live plans for them. `index.html` shows everything.") if cut else ""
     return "```mermaid\n" + "\n".join(lines) + "\n```" + note
+
+
+def _rank(roots: list[str], cs: list[dict], interfaces: list[dict], estimates: dict, penalty: int,
+          doubts: dict, after: int) -> tuple[list[str], list[str] | None, list[dict]]:
+    """The order to take the work in (the core's ranking), written into
+    `interfaces`: standing claims and estimates move it, and nothing else
+    reads them. Returns the work list, what on it needs a second look
+    (`None` where claims were not read), and the list for refuters."""
+    standing = {i["name"]: sum(1 for cl in i["claims"] if not cl["expired"]) for i in interfaces}
+    tried = {i["name"]: i["tried"] for i in interfaces if i["tried"]}
+    ranked = core({"op": "rank", "roots": roots, "level": "compiled",
+                   # In the order of their numbers, whatever order they were read in: the
+                   # same project and the same claims give the same list.
+                   "contributions": sorted(cs, key=lambda k: k["id"]),
+                   "estimates": sorted(estimates.items()), "penalty": penalty,
+                   "claims": sorted((n, k) for n, k in standing.items() if k),
+                   # What is recorded of doubt: a maintainer's figures, claims that came to
+                   # nothing, and contributors who looked for a refutation and found none.
+                   "doubts": sorted(doubts.items()),
+                   "dropped": sorted((n, len(x["dropped"])) for n, x in tried.items() if x["dropped"]),
+                   "looks": sorted((n, len(x["looked"])) for n, x in tried.items() if x["looked"])})
+    entries = {e["iface"]: (at_, e) for at_, e in enumerate(ranked["entries"], 1)}
+    for i in interfaces:
+        at_, e = entries.get(i["name"], (None, {}))
+        i.update(number=ranked["numbers"].get(i["name"]), rank=at_, direct=e.get("direct"),
+                 score=e.get("score"), via=e.get("via"),
+                 doubt=ranked["doubts"].get(i["name"]), doubt_direct=ranked["doubt_direct"].get(i["name"]))
+    work = [e["iface"] for e in ranked["entries"]]
+    attention = None
+    if all(i["tried"] is not None for i in interfaces):
+        by_name = {i["name"]: i for i in interfaces}
+        attention = [n for n in work if len(by_name[n]["tried"]["dropped"]) >= after]
+    return work, attention, ranked["doubtful"]
+
+
+def refresh(s: dict, pulls: list[dict], now: float | None = None) -> dict:
+    """A published state, brought up to the pull requests as they are now.
+
+    The state on the project's page is of the right main but only as fresh
+    as the last job that wrote it: a claim opened since is on a pull request
+    and not on the page. What depends on the pull requests is worked out
+    again here (claims, what was tried, the order of the work, the list for
+    refuters), from `s` and `pulls` alone: `s` stands in for the ledger,
+    which had every claim `s` shows when `s` was written. The result is what
+    the project's own job would write now."""
+    s = json.loads(json.dumps(s))
+    names = [i["name"] for i in s["interfaces"]]
+    merged = {k["id"] for k in s["contributions"]} | set(s["broken"]["prs"])
+    claimed = claims(pulls, names, time.time() if now is None else now, s["claim_ttl_hours"], merged)
+    looked = looks(pulls, names)
+    for i in s["interfaces"]:
+        was = i.get("tried") or {"dropped": [], "refusals": 0, "looked": []}
+        ever = set(was["dropped"]) | {cl["pr"] for cl in i["claims"]}
+        i["claims"] = [{k: v for k, v in cl.items() if k != "interface"}
+                       for cl in claimed if cl["interface"] == i["name"]]
+        ever |= {cl["pr"] for cl in i["claims"]}
+        standing = {cl["pr"] for cl in i["claims"] if not cl["expired"]}
+        i["tried"] = {"dropped": sorted(n for n in ever if n not in merged and n not in standing),
+                      "refusals": was["refusals"],
+                      "looked": sorted(set(was["looked"]) | {l["author"] for l in looked
+                                                             if l["interface"] == i["name"]})}
+    cs = [{k: c[k] for k in ("id", "provides", "requires", "imports", "verified")} for c in s["contributions"]]
+    work, attention, doubtful = _rank(s["roots"], cs, s["interfaces"], s["estimates"], s["claim_penalty"],
+                                      s["doubts"], s["attention_after"])
+    s.update(claims=claimed, looks=looked, work=work, attention=attention, doubtful=doubtful)
+    return s
 
 
 def markdown(s: dict) -> str:

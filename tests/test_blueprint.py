@@ -326,6 +326,39 @@ class Blueprint(unittest.TestCase):
         self.assertEqual(same(set_), same(later))
         self.assertEqual(same(bare), same(later))
 
+    def test_8_brought_up_to_the_pull_requests(self):
+        # A clone reads the published state and the pull requests as they are now, and
+        # works out again what depends on them. That gives what the project's own job
+        # would write now: here the two are compared whole.
+        bot, t0 = self.bot, 1_800_000_000.0
+        pull = lambda n, user, body, state="open", at="2027-01-15T08:00:00Z": {
+            "number": n, "user": user, "title": "t", "body": body, "draft": True, "updated_at": at, "state": state}
+        then = [pull(401, "uma", "Claims: Spec.MaxSpec"), pull(402, "vic", "Claims: Spec.Report"),
+                pull(403, "wes", "Claims: Spec.Report", at="2026-12-01T08:00:00Z")]       # lapsed
+        published = blueprint.state(bot, "someone/project", then, now=t0)
+        blueprint.note_claims(bot, published)
+        cases = {
+            "nothing new": then,
+            "a claim opened since": then + [pull(404, "xena", "Claims: Spec.MaxSpec")],
+            "a claim given up, and a look": [then[0], pull(402, "vic", "Claims: Spec.Report\n\nNot refuted: Spec.Report",
+                                                           state="closed"), then[2]],
+            "all gone": [],
+        }
+        for name, now_ in cases.items():
+            with self.subTest(name):
+                self.assertEqual(blueprint.refresh(published, now_, now=t0),
+                                 blueprint.state(bot, "someone/project", now_, now=t0))
+        # The new claim moves the order of the work, as it would on the page.
+        fresh = blueprint.refresh(published, cases["a claim opened since"], now=t0)
+        i = {x["name"]: x for x in fresh["interfaces"]}
+        self.assertEqual([c["pr"] for c in i["Spec.MaxSpec"]["claims"]], [401, 404])
+        self.assertNotEqual(published, fresh)
+        # A page written without the pull requests has no record of what was tried;
+        # the claims of now are still shown.
+        bare = blueprint.refresh(blueprint.state(bot, "someone/project"), then, now=t0)
+        self.assertEqual([(c["pr"], c["interface"]) for c in bare["claims"]],
+                         [(401, "Spec.MaxSpec"), (402, "Spec.Report"), (403, "Spec.Report")])
+
     def test_6_claims_from_a_job(self):
         job = self.tmp / "job6"
         subprocess.run(["git", "clone", "-q", str(self.hub.path), str(job / "repo")], check=True)

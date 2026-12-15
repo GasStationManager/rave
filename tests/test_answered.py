@@ -16,7 +16,7 @@ from pathlib import Path
 
 from support import ProjectCase, offer
 from sources import pos
-from rave import blueprint
+from rave import blueprint, shell
 from rave.__main__ import main as rave
 from rave.remote import RemoteHub
 
@@ -64,6 +64,35 @@ class Answered(ProjectCase):
                        "--head", good, "--since", at(60)])
         self.assertEqual(rc, 0, out.getvalue())
         self.assertIn("answered already by ledger entry", out.getvalue())
+
+    def test_3_a_build_that_fails_says_where(self):
+        # The end of a build's log is often the middle of a goal. The result has the
+        # first errors with their places, and the whole log is kept in a file.
+        bot = self.bot
+        n = bot.open_pr("mallory")
+        long_goal = "example : " + " ∧ ".join(f"x{i} = {i}" for i in range(400)) + " := by intro"
+        text = pos(n, "def term : Spec.Pos := ⟨1, by decide⟩\ntheorem wrong : (1 : Nat) = 2 := rfl\n" + long_goal)
+        r = bot.submit(n, offer(self.hub, self.main(), {f"Contrib/P{n}.lean": text}), dry_run=True)
+        self.assertEqual((r["decision"], r["build"]["ok"]), ("refuse", False), r)
+        first = r["build"]["errors"][0]
+        self.assertRegex(first, rf"Contrib/P{n}\.lean:\d+:\d+: ")
+        whole = Path(r["build"]["log_file"]).read_text()
+        self.assertIn(first.splitlines()[0], whole)
+        self.assertTrue(whole.endswith(r["build"]["log_tail"]))
+        # A log whose end is one long goal: the errors are found above the cut.
+        self.assertIn("Some required targets", whole)
+        log = whole.replace("Some required targets", "x : Nat\n" * 2000 + "Some required targets")
+        self.assertNotIn(first.splitlines()[0], log[-2000:])
+        self.assertEqual(shell.first_errors(log)[0].splitlines()[0], first.splitlines()[0])
+        self.assertLessEqual(len(shell.first_errors(log)), 3)
+        self.assertTrue(all(len(e) <= 604 for e in shell.first_errors(log)))
+        kept = bot.ledger()[-1]
+        self.assertEqual((kept["event"], kept["build"]["errors"]), ("gate", r["build"]["errors"]))
+        self.assertNotIn("log_file", kept["build"])
+        from rave.contribute import show_check
+        shown = show_check(r)
+        self.assertLess(shown.index("The first errors of the build"), shown.index("The end of the build's log"))
+        self.assertIn(f"The whole log: {r['build']['log_file']}", shown)
 
     def test_2_a_state_from_before_a_merge(self):
         hub, tmp = self.hub, Path(self._tmp.name)

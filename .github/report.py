@@ -16,6 +16,10 @@ def report(path: str) -> str:
         line = f"**rave**: accepted{merged}."
     else:
         line = f"**rave**: refused, `{r.get('code')}`: {r.get('detail', '')}".rstrip(": ") + "."
+    errors = (r.get("build") or {}).get("errors") or []
+    if errors:
+        shown = "\n\n".join(errors).replace("```", "` ` `")
+        line += f"\n\nThe first error{'s' if len(errors) > 1 else ''} of the build:\n\n```\n{shown}\n```\n\n"
     where = os.environ.get("RAVE_STATE_URL")
     if where:
         line += f" What is solved and what is open: [the project's state]({where})."

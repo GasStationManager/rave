@@ -1194,17 +1194,28 @@ because alternatives are useful at link time. A project can turn this off.
   - `work` prints what is open: each interface's comment, where it is
     declared, the plans tried, who has claimed it. It reads the published
     state if that is of the remote's main, and otherwise works the state out
-    in the clone, listing the project's pull requests itself for the claims.
-    If it cannot list them it says so, with the reason: a list without
-    claims looks like a list on which everything is free.
+    in the clone. Either way it lists the project's pull requests itself
+    and works out again what depends on them (claims, what was tried, the
+    order, the list for refuters): the page is only as fresh as the last
+    job that wrote it, and for a minute or two a new claim is on a pull
+    request and not on the page. That gives what the project's job would
+    write now (tested by comparing the two whole). If it cannot list them
+    it says so, with the reason and the time the page's claims are of: a
+    list without claims looks like a list on which everything is free.
   - `claim <interface>` pushes a branch with nothing new on it, opens a
     draft pull request with the claiming line, and writes the file to start
     from, `Contrib/P<n>.lean`, with the import and the type in place. With
     `--needs A B` it starts a plan: an interface file for each name and a
-    `term` that takes them as arguments.
+    `term` that takes them as arguments. It reads the claims as `work`
+    does, and once its own claim is open it looks once more: two who looked
+    at the same moment both saw the interface free, and each is told of
+    the other then. A claim still blocks nobody.
   - `check` runs the gate in the clone on the contribution's files added to
     the remote's main, and prints the decision the project's gate would
-    give. Nothing is sent.
+    give. Nothing is sent. When the build fails it prints the first errors
+    with their places before the end of the log (which alone is often the
+    middle of a goal), and where the whole log is kept. The gate's comment
+    on a pull request has the first errors too.
   - `send` checks, pushes the files to the pull request's branch and marks
     it ready for review, which is when the project's gate looks at it. If
     it cannot mark it ready it prints what `gh` said, and that the gate has

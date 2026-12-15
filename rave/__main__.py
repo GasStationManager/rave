@@ -184,7 +184,7 @@ def contributor(a: argparse.Namespace) -> int:
     clone = contribute.Clone(a.dir, a.project, a.to, a.deps)
     if a.cmd == "work":
         out, ok = clone.state(a.fresh), True
-        text = contribute.show_work(out, clone.unread)
+        text = contribute.show_work(out, clone.unread, clone.asof)
     elif a.cmd == "claim":
         out, ok = clone.claim(a.interface, a.needs, a.pr), True
         text = contribute.show_claim(out)

@@ -142,8 +142,12 @@ def attempt(clone: Clone, s: dict, iface: str, agent: str, tasks: list[str] = ("
                 kind = "refutation" if m.get("provides") == BOTTOM else "plan" if m.get("requires") else "fill"
                 return {**out, "outcome": "sent", "ready": sent["ready"], "kind": kind, "manifest": m,
                         **({"ready_error": sent["ready_error"]} if "ready_error" in sent else {})}
+            build = result.get("build") or {}
             feedback = (f"{result.get('code', '')} {result.get('detail', '')}\n"
-                        + ((result.get("build") or {}).get("log_tail") or ""))
+                        + "".join(e + "\n\n" for e in build.get("errors") or [])
+                        + (f"The whole log of the build is in {build['log_file']}; its end:\n"
+                           if build.get("log_file") else "")
+                        + (build.get("log_tail") or ""))
             log(f"P{n} {iface}: refused here, {result.get('code', '')}")
         if task == "refute":
             # Looked and found nothing: worth knowing, and the project reads it off

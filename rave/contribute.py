@@ -12,6 +12,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 from . import blueprint
@@ -73,6 +74,7 @@ class Clone:
         remotes = self.hub.out("remote").split()
         self.project = project or ("upstream" if "upstream" in remotes else "origin")
         self.unread: str | None = None       # why the state last read has no claims, if known
+        self.asof: tuple[str, str] | None = None   # its claims are the page's, of this time, and why
         self.to = to
         self.branch = branch
         self.private = (self.dir / self.hub.out("rev-parse", "--git-common-dir")).resolve() / "rave"
@@ -96,8 +98,14 @@ class Clone:
 
     def state(self, fresh: bool = False) -> dict:
         """The project's state: as published on the remote if it is there
-        and is of the remote's main; else worked out here, which builds main."""
+        and is of the remote's main; else worked out here, which builds main.
+        Either way with the claims as the pull requests have them now: the
+        published state is only as fresh as the last job that wrote it, and
+        a claim opened since is on a pull request and not yet on the page."""
         main = self.main()
+        project = self.repository(self.project)
+        pulls, why = read_pulls(project)
+        self.unread = self.asof = None
         if not fresh:
             r = self.hub.git("fetch", "--quiet", "--no-tags", self.project,
                              f"+refs/heads/rave-state:{STATE}", check=False)
@@ -105,15 +113,21 @@ class Clone:
                 try:
                     s = json.loads(self.hub.read(self.hub.rev(STATE), "state.json"))
                     if s.get("schema") == blueprint.SCHEMA and s.get("main") == main:
-                        self.unread = None if s.get("claims") is not None else \
-                            "the project's own job could not read its pull requests"
+                        if pulls is not None:
+                            try:
+                                return blueprint.refresh(s, pulls)
+                            except ShellError as e:        # rave not built here: the page as it is
+                                why = str(e)
+                        if s.get("claims") is None:
+                            self.unread = f"the project's own job could not read its pull requests, and here: {why}"
+                        else:
+                            self.asof = (self.hub.out("log", "-1", "--format=%cI", STATE, check=False), why)
                         return s
                 except (ValueError, ShellError):
                     pass
         # Worked out here, the claims have to be read here too: they are on
         # the project's pull requests, and nowhere in the repository.
-        project = self.repository(self.project)
-        pulls, self.unread = read_pulls(project)
+        self.unread = why
         return blueprint.state(self.bot(), project, pulls)
 
     def repository(self, remote: str) -> str | None:
@@ -173,6 +187,15 @@ class Clone:
             if r.returncode != 0:
                 raise ShellError(f"cannot push to {self.to}: {r.stderr.decode().strip()}")
             pr = self._open(iface, branch)
+            # Two who looked at the same moment both saw it free. Look once more, now
+            # that this claim is there to be seen by the other.
+            pulls, _ = read_pulls(self.repository(self.project))
+            seen = {c["pr"] for c in standing} | {pr}
+            also = [c for c in blueprint.claims(pulls or [], [iface], time.time(), s["claim_ttl_hours"])
+                    if not c["expired"] and c["pr"] not in seen]
+            if also:
+                notes.append("claimed at the same moment by " + ", ".join(f"#{c['pr']} {c['author']}" for c in also)
+                             + "; the lower number was first")
         self._note(pr, interface=iface, **({"branch": branch, "to": self.to} if branch else {}))
         written = self.start(pr, iface, found.get("path") or blueprint.path_of(iface), list(needs))
         return {"pr": pr, "interface": iface, "branch": branch, "written": written, "notes": notes}
@@ -321,7 +344,7 @@ def read_pulls(project: str | None) -> tuple[list[dict] | None, str | None]:
     return pulls, None
 
 
-def show_work(s: dict, unread: str | None = None) -> str:
+def show_work(s: dict, unread: str | None = None, asof: tuple[str, str] | None = None) -> str:
     by_name = {i["name"]: i for i in s["interfaces"]}
     by_id = {k["id"]: k for k in s["contributions"]}
     lines = [f"main {s['main'][:12]}: {len(s['work'])} open"]
@@ -336,6 +359,10 @@ def show_work(s: dict, unread: str | None = None) -> str:
             lines.append("  plans so far: " + ", ".join(plans))
         for c in i.get("claims", []):
             lines.append(f"  claimed by #{c['pr']} {c['author']}" + (" (lapsed)" if c["expired"] else ""))
+    if asof:
+        lines.append(f"\nCLAIMS ARE AS THE PROJECT'S PAGE HAD THEM at {asof[0]}: {asof[1]}.\n"
+                     "A claim opened since then is not shown. Claims are the project's open draft pull "
+                     "requests with a line\n`Claims: <interface>`.")
     if s.get("claims") is None:
         lines.append("\nCLAIMS WERE NOT READ" + (f": {unread}" if unread else "") + ".\nAn interface above may "
                      "be claimed already. Claims are the project's open draft pull requests with a line\n"
@@ -364,7 +391,12 @@ def show_check(r: dict) -> str:
         lines.append("  new interfaces: " + ", ".join(r["ifaces"]))
     build = r.get("build") or {}
     if build.get("log_tail"):
+        if build.get("errors"):
+            lines += ["", "The first errors of the build:", ""] + [e + "\n" for e in build["errors"]]
+            lines.append("The end of the build's log:")
         lines.append(build["log_tail"])
+        if build.get("log_file"):
+            lines.append(f"\nThe whole log: {build['log_file']}")
     if "sent" in r:
         if not r["sent"]:
             lines.append("not sent")

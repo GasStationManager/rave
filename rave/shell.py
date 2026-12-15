@@ -205,6 +205,27 @@ def build_status(dir: Path, modules: list[str], timeout: float = 900, confine: b
     return run_bounded(confined_build(cmd, dir, deps), dir, timeout)
 
 
+ERROR_AT = re.compile(r"^(?:error: \S+?\.lean:\d+:\d+: |\S+?\.lean:\d+:\d+: error: )")
+NEXT_MESSAGE = re.compile(r"^(?:error|warning|info|trace)\b|^\S+?\.lean:\d+:\d+: |^[✖⚠ℹ✔]")
+
+
+def first_errors(log: str, most: int = 3, each: int = 600) -> list[str]:
+    """The first errors of a build's log that say where they are (file, line,
+    column), each with the start of its message. The end of a log is often
+    the middle of a goal; what failed and where is above it."""
+    out, lines = [], log.splitlines()
+    for i, line in enumerate(lines):
+        if len(out) == most:
+            break
+        if ERROR_AT.match(line):
+            j = i + 1
+            while j < len(lines) and j - i < 12 and not NEXT_MESSAGE.match(lines[j]):
+                j += 1
+            text = "\n".join(lines[i:j]).rstrip()
+            out.append(text if len(text) <= each else text[:each] + " ...")
+    return out
+
+
 def unbuilt(build: Path, modules: list[str]) -> list[str]:
     """Those of `modules` the build directory `build` has no compiled file for."""
     return [m for m in modules

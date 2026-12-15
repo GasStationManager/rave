@@ -318,11 +318,19 @@ class Bot:
                             raise
                     build = {"ok": ok, "seconds": round(time.monotonic() - t0, 2),
                              "log_tail": "" if ok else log[-2000:]}
+                    if not ok:
+                        # The end of the log alone is often the middle of a goal.
+                        build["errors"] = shell.first_errors(log)
+                        kept = self.state / "logs" / f"P{pr}.log"
+                        kept.parent.mkdir(parents=True, exist_ok=True)
+                        kept.write_text(log)
                     request.update(build_ok=ok, probes=probes, tampered=tampered)
                     reply = core(request)
                 self.record("gate", pr=pr, author=self.author_of(pr), head=head, base=main,
                             changes=request["changes"], decision=reply, build=build, dry_run=dry_run)
                 result = {"pr": pr, "head": head, "base": main, **reply, "build": build}
+                if build and not build["ok"]:
+                    result["build"] = {**build, "log_file": str(kept)}     # here, so not in the ledger
                 if reply["decision"] != "accept" or dry_run:
                     return result
                 commit = self.hub.commit_tree(tree, [main, head], f"Merge P{pr}")

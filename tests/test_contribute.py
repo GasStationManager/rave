@@ -116,8 +116,32 @@ class Contribute(unittest.TestCase):
         blueprint.publish(self.hub, s)
         rc, text = self.run_cli("work")
         self.assertIn("claimed by #9 dave", text)
+        # The pull requests could not be listed here: the page's claims, and it is said
+        # that they are the page's and of when.
+        self.assertIn("CLAIMS ARE AS THE PROJECT'S PAGE HAD THEM at 2", text)
+        self.assertIn("HTTP 403", text)
         rc, text = self.run_cli("work", "--json")
         self.assertEqual(json.loads(text), s)
+        # They can be listed: a claim opened since the page was written is shown, and
+        # the state is what the project's job would write now.
+        dave = {"number": 9, "user": "dave", "title": "", "body": "Claims: Spec.Report", "draft": True,
+                "updated_at": "2100-01-01T00:00:00Z", "state": "open"}
+        erin = {**dave, "number": 7, "user": "erin", "body": "Claims: Spec.MaxSpec"}
+        (self.tmp / "pulls.jsonl").write_text(json.dumps(dave) + "\n" + json.dumps(erin) + "\n")
+        os.environ["FAKE_GH_PULLS"] = str(self.tmp / "pulls.jsonl")
+        try:
+            rc, text = self.run_cli("work")
+            self.assertIn("claimed by #9 dave", text)
+            self.assertIn("claimed by #7 erin", text)
+            self.assertNotIn("CLAIMS ARE AS", text)
+            rc, text = self.run_cli("work", "--json")
+            self.assertEqual(json.loads(text), blueprint.refresh(s, [dave, erin]))
+            self.assertNotEqual(json.loads(text), s)
+            # `claim` reads the same state, so it is told before it opens a second claim.
+            found = next(i for i in Clone(self.dir).state()["interfaces"] if i["name"] == "Spec.MaxSpec")
+            self.assertEqual([c["pr"] for c in found["claims"]], [7])
+        finally:
+            del os.environ["FAKE_GH_PULLS"]
 
     def test_2_claim_check_send(self):
         before = self.refs()
@@ -131,7 +155,9 @@ class Contribute(unittest.TestCase):
         main = self.hub.rev("refs/heads/main")
         self.assertEqual(self.hub.out("rev-parse", f"{branch}^"), main)
         self.assertEqual(self.hub.out("rev-parse", f"{branch}^{{tree}}"), self.hub.out("rev-parse", f"{main}^{{tree}}"))
-        self.assertEqual(self.asked()[-1], [
+        # (The last thing asked is a second look at the pull requests, once the claim is open.)
+        self.assertIn("/pulls?state=open", self.asked()[-1][2])
+        self.assertEqual([a for a in self.asked() if a[:3] == ["api", "-X", "POST"]][-1], [
             "api", "-X", "POST", "repos/someone/project/pulls", "-f", "title=Claim Spec.Pos",
             "-f", f"head=someone:{branch}", "-f", "base=main", "-f", "body=Claims: Spec.Pos",
             "-F", "draft=true", "--jq", ".number"])
