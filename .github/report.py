@@ -54,6 +54,15 @@ def notices(path: str) -> dict[int, str]:
             out.setdefault(e["pr"], []).append(
                 head + why + "Until it builds again it counts for nothing, and a maintainer may remove it.\n\n"
                 f"{REVISE}\n\n<details><summary>end of the build log</summary>\n\n```\n{log}\n```\n\n</details>\n")
+        elif e.get("event") == "claim_settled":
+            by = f", by #{e['by']}" if e.get("by") else ""
+            what = ("It cannot be solved, so nothing is left to do for it."
+                    if e.get("state") == "refuted" else
+                    "Nothing is left to fill for it. A second solution is still a contribution, "
+                    "and is gated like any other.")
+            out.setdefault(e["pr"], []).append(
+                f"**rave**: `{e['interface']}`, which this pull request claims, is {e.get('state')} now{by}. "
+                f"{what} To drop the claim, close this pull request.\n")
         elif e.get("event") == "excised":
             for n in e.get("removed", []):
                 why = "" if n == e.get("pr") or e.get("pr") is None else f" with P{e['pr']}, which it imports"

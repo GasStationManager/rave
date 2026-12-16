@@ -1209,7 +1209,12 @@ because alternatives are useful at link time. A project can turn this off.
     `term` that takes them as arguments. It reads the claims as `work`
     does, and once its own claim is open it looks once more: two who looked
     at the same moment both saw the interface free, and each is told of
-    the other then. A claim still blocks nobody.
+    the other then. A claim still blocks nobody. When someone else's
+    contribution then solves or refutes the interface, the claim that is
+    left is marked in the state (nothing left to fill), `work` says so to
+    its owner, and the project's job says it once on the pull request
+    (ledger: `claim_settled`). It is not closed: a second solution is
+    still a contribution.
   - `check` runs the gate in the clone on the contribution's files added to
     the remote's main, and prints the decision the project's gate would
     give. Nothing is sent. When the build fails it prints the first errors

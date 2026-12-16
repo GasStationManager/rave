@@ -344,7 +344,8 @@ def read_pulls(project: str | None) -> tuple[list[dict] | None, str | None]:
     return pulls, None
 
 
-def show_work(s: dict, unread: str | None = None, asof: tuple[str, str] | None = None) -> str:
+def show_work(s: dict, unread: str | None = None, asof: tuple[str, str] | None = None,
+              mine: frozenset[int] = frozenset()) -> str:
     by_name = {i["name"]: i for i in s["interfaces"]}
     by_id = {k["id"]: k for k in s["contributions"]}
     lines = [f"main {s['main'][:12]}: {len(s['work'])} open"]
@@ -358,7 +359,15 @@ def show_work(s: dict, unread: str | None = None, asof: tuple[str, str] | None =
         if plans:
             lines.append("  plans so far: " + ", ".join(plans))
         for c in i.get("claims", []):
-            lines.append(f"  claimed by #{c['pr']} {c['author']}" + (" (lapsed)" if c["expired"] else ""))
+            lines.append(f"  claimed by #{c['pr']} {c['author']}" + (" (lapsed)" if c["expired"] else "")
+                         + (" (yours)" if c["pr"] in mine else ""))
+    # A claim of this clone's on an interface someone else has settled since: the
+    # interface is off the list above, so say it here.
+    for c in s.get("claims") or []:
+        if c.get("settled") and c["pr"] in mine:
+            by = f" (by #{c['settled']['by']})" if c["settled"].get("by") else ""
+            lines.append(f"\nYour claim #{c['pr']} on {c['interface']}: it is {c['settled']['state']} now{by}. "
+                         "Close the pull request to drop the claim, or send a second solution.")
     if asof:
         lines.append(f"\nCLAIMS ARE AS THE PROJECT'S PAGE HAD THEM at {asof[0]}: {asof[1]}.\n"
                      "A claim opened since then is not shown. Claims are the project's open draft pull "

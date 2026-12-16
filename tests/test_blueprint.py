@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 import unittest.mock
@@ -343,6 +344,8 @@ class Blueprint(unittest.TestCase):
             "a claim given up, and a look": [then[0], pull(402, "vic", "Claims: Spec.Report\n\nNot refuted: Spec.Report",
                                                            state="closed"), then[2]],
             "all gone": [],
+            # Spec.PayAll is solved: a claim on it has nothing left to fill.
+            "a claim on what is solved": then + [pull(405, "yan", "Claims: Spec.PayAll")],
         }
         for name, now_ in cases.items():
             with self.subTest(name):
@@ -353,6 +356,26 @@ class Blueprint(unittest.TestCase):
         i = {x["name"]: x for x in fresh["interfaces"]}
         self.assertEqual([c["pr"] for c in i["Spec.MaxSpec"]["claims"]], [401, 404])
         self.assertNotEqual(published, fresh)
+        # A claim on an interface someone else has solved is marked, and its author told
+        # once, on the pull request (the ledger entry is what the comment is made from).
+        late = blueprint.state(bot, "someone/project", cases["a claim on what is solved"], now=t0)
+        mark = next(c for c in late["claims"] if c["pr"] == 405)["settled"]
+        self.assertEqual((mark["state"], isinstance(mark["by"], int)), ("solved", True))
+        self.assertTrue(all("settled" not in c for c in late["claims"] if c["pr"] != 405))
+        k = len(bot.ledger())
+        blueprint.note_claims(bot, late)
+        blueprint.note_claims(bot, late)
+        told = [e for e in bot.ledger()[k:] if e["event"] == "claim_settled"]
+        self.assertEqual([(e["pr"], e["interface"], e["state"], e["by"]) for e in told],
+                         [(405, "Spec.PayAll", "solved", mark["by"])])
+        sys.path.insert(0, str(Path(__file__).parent.parent / ".github"))
+        import report
+        (self.tmp / "written.json").write_text(json.dumps(told))
+        said = report.notices(str(self.tmp / "written.json"))
+        self.assertIn(f"`Spec.PayAll`, which this pull request claims, is solved now, by #{mark['by']}", said[405])
+        from rave.contribute import show_work
+        self.assertIn("Your claim #405 on Spec.PayAll: it is solved now", show_work(late, mine=frozenset({405})))
+        self.assertNotIn("Your claim", show_work(late, mine=frozenset({401})))
         # A page written without the pull requests has no record of what was tried;
         # the claims of now are still shown.
         bare = blueprint.refresh(blueprint.state(bot, "someone/project"), then, now=t0)

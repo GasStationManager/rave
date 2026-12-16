@@ -87,6 +87,22 @@ def looks(pulls: list[dict], names: list[str]) -> list[dict]:
     return out
 
 
+SETTLED = ("solved", "verified", "refuted")
+
+
+def _place(claimed: list[dict] | None, interfaces: list[dict]) -> None:
+    """Put each claim with its interface. A claim on an interface that has
+    been solved or refuted since (by someone else: a pull request on main
+    claims nothing) is marked: nothing is left to fill for it."""
+    by_name = {i["name"]: i for i in interfaces}
+    for cl in claimed or []:
+        i = by_name[cl["interface"]]
+        if i["state"] in SETTLED:
+            by = i["refuted_by"][:1] if i["state"] == "refuted" else [i["solved_by"]]
+            cl["settled"] = {"state": i["state"], "by": by[0] if by else None}
+        i["claims"].append({k: v for k, v in cl.items() if k != "interface"})
+
+
 def note_claims(bot, s: dict) -> None:
     """Put claims in the ledger: each once, and once more each time it
     lapses (a lapsed claim stands again when something happens on its pull
@@ -99,6 +115,12 @@ def note_claims(bot, s: dict) -> None:
         for event in ["claim"] + (["claim_expired"] if c["expired"] else []):
             if key(event, c["pr"], c["interface"], c["updated"]) not in seen:
                 bot.record(event, pr=c["pr"], author=c["author"], interface=c["interface"], updated=c["updated"])
+    # A claim whose interface someone else has solved or refuted: once, so that
+    # its author is told where they will see it, on their pull request.
+    seen = {(e["pr"], e["interface"]) for e in bot.ledger() if e["event"] == "claim_settled"}
+    for c in s["claims"] or []:
+        if c.get("settled") and (c["pr"], c["interface"]) not in seen:
+            bot.record("claim_settled", pr=c["pr"], author=c["author"], interface=c["interface"], **c["settled"])
     seen = {(e["pr"], e["interface"]) for e in bot.ledger() if e["event"] == "looked"}
     for l in s.get("looks") or []:
         if (l["pr"], l["interface"]) not in seen:
@@ -176,9 +198,7 @@ def state(bot, repository: str | None = None, pulls: list[dict] | None = None,
               if n in names and isinstance(e, int) and not isinstance(e, bool) and e >= 1}
     merged = {k["id"] for k in cs} | set(c["broken"]["removed"])
     claimed = None if pulls is None else claims(pulls, names, time.time() if now is None else now, ttl, merged)
-    for cl in claimed or []:
-        next(i for i in interfaces if i["name"] == cl["interface"])["claims"].append(
-            {k: v for k, v in cl.items() if k != "interface"})
+    _place(claimed, interfaces)
 
     # What was tried and came to nothing, off the ledger: pull requests that
     # claimed an interface and are neither on main nor a standing claim now
@@ -376,12 +396,14 @@ def refresh(s: dict, pulls: list[dict], now: float | None = None) -> dict:
     merged = {k["id"] for k in s["contributions"]} | set(s["broken"]["prs"])
     claimed = claims(pulls, names, time.time() if now is None else now, s["claim_ttl_hours"], merged)
     looked = looks(pulls, names)
+    before = {}
+    for i in s["interfaces"]:
+        before[i["name"]] = set((i.get("tried") or {}).get("dropped", [])) | {cl["pr"] for cl in i["claims"]}
+        i["claims"] = []
+    _place(claimed, s["interfaces"])
     for i in s["interfaces"]:
         was = i.get("tried") or {"dropped": [], "refusals": 0, "looked": []}
-        ever = set(was["dropped"]) | {cl["pr"] for cl in i["claims"]}
-        i["claims"] = [{k: v for k, v in cl.items() if k != "interface"}
-                       for cl in claimed if cl["interface"] == i["name"]]
-        ever |= {cl["pr"] for cl in i["claims"]}
+        ever = before[i["name"]] | {cl["pr"] for cl in i["claims"]}
         standing = {cl["pr"] for cl in i["claims"] if not cl["expired"]}
         i["tried"] = {"dropped": sorted(n for n in ever if n not in merged and n not in standing),
                       "refusals": was["refusals"],
