@@ -313,4 +313,11 @@ def independence_stmt : Prop :=
     gate a = .accept ra → gate b = .accept rb →
     gate { b with baseFiles := b.baseFiles ++ a.changes.map (·.path) } = .accept rb
 
+/-- A link's challenge imports specification modules of main and nothing
+else, whatever the shell says the link reaches; and it imports every
+specification module the link does reach. -/
+def challenge_spec_only_stmt : Prop :=
+  ∀ (files reached : List String) (m : String),
+    (m ∈ challengeModules files reached ↔ m ∈ specModules files ∧ m ∈ reached)
+
 end Rave.Statements

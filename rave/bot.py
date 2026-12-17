@@ -408,12 +408,14 @@ class Bot:
         if not plan["ok"]:
             self.record("link", root=root, base=main, ok=False, reason="no link")
             return {"ok": False, "reason": "no link"}
+        # The challenge is written once the link is built: it imports the
+        # specification modules the link reaches, and which those are is
+        # read off the build.
         added = {plan["path"]: plan["text"],
-                 plan["challenge_path"]: plan["challenge_text"],
                  plan["comparator_path"]: json.dumps(plan["comparator"], indent=2) + "\n"}
         paranoid = bool(c["config"].get("paranoid", True))
         strong = {"ran": False, "accepted": None, "outcome": None, "paranoid": paranoid, "log_tail": ""}
-        program, covered = None, []
+        program, covered, spec = None, [], []
         dir, out = (shell.fresh_dir(self.work) for _ in range(2))
         term = f"{plan['module']}.term"
         try:
@@ -445,15 +447,31 @@ class Bot:
                     raise ShellError(f"the export of the link does not hold the terms it names: "
                                      f"{sorted(set(named) - set(covered))}")
                 tdir = self._trusted(main, files)
+                challenge = core({"op": "challenge", "revision": revision, "root": root,
+                                  "base_files": files,
+                                  "reached": sorted(p["module"] for p in probes)})
+                spec = challenge["modules"]
+                added[plan["challenge_path"]] = challenge["text"]
                 for path in (plan["challenge_path"], plan["comparator_path"]):
                     (tdir / path).parent.mkdir(parents=True, exist_ok=True)
                     (tdir / path).write_text(added[path])
-                outcome, slog = shell.strong_check(tdir, plan["comparator_path"], paranoid,
-                                                   export=out / "main.export")
-                strong.update(ran=outcome != "unavailable", outcome=outcome,
-                              accepted={"accepted": True, "rejected": False}.get(outcome),
-                              log_tail=slog[-1500:])
-                if outcome == "error":
+                rivals = self._declared_elsewhere(tdir, files, spec, root, c["config"])
+                if rivals:
+                    # The challenge names the root, and a name says which
+                    # statement is meant only while one module declares it.
+                    outcome = None
+                    check = {"ok": False, "code": "root_ambiguous",
+                             "detail": f"{root} is also declared by {', '.join(rivals)}, which this "
+                                       f"link does not reach: a root's name must be declared once"}
+                else:
+                    outcome, slog = shell.strong_check(tdir, plan["comparator_path"], paranoid,
+                                                       export=out / "main.export")
+                    strong.update(ran=outcome != "unavailable", outcome=outcome,
+                                  accepted={"accepted": True, "rejected": False}.get(outcome),
+                                  log_tail=slog[-1500:])
+                if rivals:
+                    pass
+                elif outcome == "error":
                     # Started, and no verdict. That is not the same as a
                     # judge that cannot run here: nothing is published.
                     check = {"ok": False, "code": "strong_error",
@@ -471,13 +489,14 @@ class Bot:
                 program = self._program(out, tdir, imports, term, root, entry["run"], revision)
             result = {"root": root, "base": main, "revision": revision, "path": plan["path"],
                       "bindings": plan["bindings"], "covers": covered, "strong": strong,
-                      "program": program, **check}
+                      "spec": spec, "program": program, **check}
             if check["ok"]:
                 # What was judged, in full, in the record of the link and in
                 # the record of each contribution it covers: a contribution's
                 # record still says what it says when the link is gone.
                 evidence = {"root": root, "revision": revision, "bindings": plan["bindings"],
-                            "covers": covered, "commit": main, "toolchain": shell.toolchain(),
+                            "covers": covered, "spec": spec, "commit": main,
+                            "toolchain": shell.toolchain(),
                             "checker": "lake comparator" + (" --paranoid" if paranoid else ""),
                             "config": plan["comparator_path"]}
                 record = dict(evidence)
@@ -504,6 +523,26 @@ class Bot:
         return {**result, "text": plan["text"]}
 
     # ---- programs -------------------------------------------------------
+
+    def _declared_elsewhere(self, tdir: Path, files: list[str], spec: list[str], root: str,
+                            config: dict) -> list[str]:
+        """The specification modules on main, outside `spec`, that declare
+        `root` too. A project may hold specifications that do not load
+        together, and the challenge imports only the one the link is built
+        on: so that the root's name still means one statement, no other
+        module may declare it. Read by the trusted probe from a build in the
+        trusted tree. With one specification there is nothing to read."""
+        others = [m for m in shell.modules_in(files)
+                  if m.split(".")[0] == "Spec" and m not in spec]
+        if not others:
+            return []
+        ok, log = shell.build(tdir, others, self.build_timeout)
+        if not ok:
+            raise ShellError("the specification does not build:\n" + "\n".join(shell.first_errors(log))
+                             + f"\n{log[-1500:]}")
+        probes = shell.probe(shell.lean_path(tdir, self.deps), others, config, self.build_timeout)
+        return sorted(p["module"] for p in probes
+                      if any(d.get("name") == root for d in p.get("declarations", [])))
 
     def _trusted(self, main: str, files: list[str]) -> Path:
         """The tree that holds the part of main no contributor wrote, and

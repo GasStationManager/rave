@@ -549,6 +549,16 @@ Lean must accept it too. The constant is named as a definition target
 (`definition_names`), so it need not be a proposition: a root that is a
 program with its proofs is judged as it stands.
 
+The challenge imports the specification modules the link reaches, which the
+bot reads off the built link, and no other. A project may therefore hold
+roots whose specifications are independent and would not load together (two
+versions of one language, each declaring the same names): each root is
+judged against the specification it is built on, and the link's record lists
+those modules (`spec`). The root is named, so its name has to mean one
+statement: the bot builds and probes the specification modules the link does
+not reach, in the trusted tree, and refuses the link (`root_ambiguous`) if
+one of them declares the root's name too.
+
 For a link the bot commits `Link/R<k>.lean`, the challenge `Link/C<k>.lean`
 and the configuration `Link/R<k>.comparator.json`. Anyone with a checkout and
 stock Lean can run the judge again:
@@ -1592,7 +1602,7 @@ function defined by well-founded recursion, derived from its checked term,
 compiled and run (§12, item 6).
 
 Build-order steps 1 and 2 (§14), on Lean v4.36.0, a toy project with four
-roots (`tests/`, 82 tests, about sixteen minutes; two more are skipped unless
+roots (`tests/`, 83 tests, about eighteen minutes; two more are skipped unless
 asked for):
 
 - The core's checks (§13.3) on 3,000 generated projects and 6,000 generated

@@ -234,6 +234,9 @@ def run(a: argparse.Namespace, bot: Bot) -> int:
     elif a.cmd == "link":
         out = bot.link(a.root, a.level)
         text = out["text"] if out["ok"] else f"no link: {out.get('code', out.get('reason'))} {out.get('detail', '')}"
+        if not out["ok"] and (out.get("strong") or {}).get("log_tail"):
+            # A judge that says no says why in its log, and nowhere else.
+            text += "\n\nThe end of the strong check's log:\n\n" + out["strong"]["log_tail"].rstrip() + "\n"
         text += show_program(out.get("program"))
     elif a.cmd == "blueprint":
         pulls = None

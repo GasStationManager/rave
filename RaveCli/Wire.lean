@@ -170,6 +170,13 @@ def handle (j : Json) : Except String Json := do
           ("theorem_names", toJson ([] : List String)),
           ("definition_names", toJson [s!"Link.R{rev}.term"]),
           ("permitted_axioms", toJson cfg.axioms)])]
+  | "challenge" =>
+    -- The challenge again, once the shell has read which specification
+    -- modules the built link reaches.
+    let rev : Nat ← fieldD j "revision" 0
+    let mods := challengeModules (← fieldD j "base_files" []) (← fieldD j "reached" [])
+    return Json.mkObj [("modules", toJson mods),
+      ("text", renderChallenge rev (← field j "root") mods)]
   | "check_link" =>
     -- `uses`: the contributions whose terms the judged text reaches, when
     -- the shell has read that off the text; else those the link names.

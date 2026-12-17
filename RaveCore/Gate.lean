@@ -460,6 +460,14 @@ def specModules (files : List String) : List String :=
       (stripDotLean f.toList).map fun cs => String.ofList (cs.map fun c => if c == '/' then '.' else c)
     else none
 
+/-- The specification modules a link's challenge imports: those on main that
+the link reaches, in the order main lists them. A project may hold roots
+whose specifications are independent, and do not load together; a link is
+judged against the specification it is built on, and no other. Whatever
+`reached` holds, nothing contributed is among the result. -/
+def challengeModules (files reached : List String) : List String :=
+  (specModules files).filter fun m => reached.contains m
+
 structure LinkVerdict where
   level : Level
   /-- Verification records to commit: one for the link, one for each
