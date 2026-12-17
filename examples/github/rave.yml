@@ -62,7 +62,7 @@ jobs:
       - uses: actions/checkout@v4   # main, with its history; never the pull request
         with:
           fetch-depth: 0
-      - uses: GasStationManager/rave@main
+      - uses: GasStationManager/rave@v0
 
   # A pull request with a line "Claims: <interface>" in its description says
   # that someone is working on that interface; a draft is enough. The state
@@ -78,7 +78,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: GasStationManager/rave@main
+      - uses: GasStationManager/rave@v0
         with:
           command: state
 
@@ -90,7 +90,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: GasStationManager/rave@main
+      - uses: GasStationManager/rave@v0
         if: inputs.command == 'link' || inputs.command == 'excise'
         id: act
         with:
@@ -98,7 +98,7 @@ jobs:
           root: ${{ inputs.root }}
           pr: ${{ inputs.pr }}
           reason: ${{ inputs.reason }}
-      - uses: GasStationManager/rave@main
+      - uses: GasStationManager/rave@v0
         with:
           command: status
       - uses: actions/upload-artifact@v4

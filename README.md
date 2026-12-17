@@ -100,6 +100,24 @@ is removed, the job says so on the pull request it came in. This has run on real
 repository; pull requests from forks and projects with dependencies have
 not (DESIGN §6.7).
 
+**Starting a project.** `python3 -m rave init DIR --root Sorted` writes what a
+project starts from: `rave.toml` with one root, `Spec/Sorted.lean` to replace
+with the specification, the Lake files, the workflow that gates pull
+requests, and a `CONTRIBUTING.md` that tells contributors (people and agents)
+what a contribution is and how to send one. It then says what to set in the
+repository's settings. Files already there are left alone.
+
+**Versions.** Releases are tags `vX.Y.Z`, and the tag `v0` moves to the
+newest `v0.*`. A project's workflow names `GasStationManager/rave@v0` and
+gets fixes as they are released; name an exact tag to change versions only by
+hand. `main` is where development happens and is not for a project to follow.
+Within a major version the ledger's entries keep their meaning (fields are
+only added), a project's files stay valid, and the commands keep their
+arguments. A contributor's checkout of rave should be of the project's major
+version; where the published state is of another format than the checkout's
+(its `schema`), the commands work the state out in the clone, which is slower
+and gives the same answer. `python3 -m rave --version` says which this is.
+
 **Contributing to a project.** In a clone of the project, with rave built
 (`lake build` in a checkout of rave, from which these are run):
 

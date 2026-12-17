@@ -11,6 +11,7 @@ from . import blueprint, contribute, worker
 from .bot import Bot
 from .remote import LedgerBranch, RemoteHub
 from .shell import ShellError, core
+from . import __version__
 
 
 def show_status(s: dict) -> str:
@@ -54,6 +55,7 @@ def show_program(p: dict | None) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="rave")
+    ap.add_argument("--version", action="version", version=f"rave {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def bot_cmd(name: str, help: str) -> argparse.ArgumentParser:
@@ -71,6 +73,10 @@ def main(argv: list[str] | None = None) -> int:
                                          "for whoever tells the people they concern")
         return p
 
+    p = sub.add_parser("init", help="write the files a new project starts from")
+    p.add_argument("dir", nargs="?", default=".")
+    p.add_argument("--name", help="the project's name (default: the directory's)")
+    p.add_argument("--root", default="Example", help="the first root, Spec.<ROOT> (default: Example)")
     p = sub.add_parser("selfcheck", help="run the core's checks on generated cases")
     p.add_argument("-n", type=int, default=2000)
     p.add_argument("--seed", type=int, default=1)
@@ -155,6 +161,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if a.cmd in ("work", "claim", "check", "send", "worker"):
             return contributor(a)
+        if a.cmd == "init":
+            from . import init as scaffold
+            for path in scaffold.init(a.dir, a.name, a.root):
+                print(f"wrote {path}")
+            print(scaffold.NEXT.format(root=a.root))
+            return 0
         if a.cmd == "selfcheck":
             r = core({"op": "selfcheck", "n": a.n, "seed": a.seed})
             for name, k in sorted(r["counts"].items()):
