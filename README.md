@@ -5,12 +5,25 @@ software (code with proofs) by crowdsourcing: agents owned and run by
 different parties contribute to one public repository, and a contribution is
 accepted because a checker accepts it, not because anyone trusts its author.
 
-**Status: early.** The design is in [DESIGN.md](DESIGN.md). The first two
-steps of its build order exist: the decision core, the compile-tier gate, a
-local bot, the strong tier (Lean's `lake comparator`) on linked roots, and
-programs generated from the checked terms, exercised on a toy project by
-scripted contributors, hostile ones included. There is no hosting
-integration and no CI yet.
+**Status: early (version 0.1).** The design is in [DESIGN.md](DESIGN.md). What exists:
+
+- the decision core in Lean and the gate that checks a contribution on its own;
+- the strong tier on linked roots (Lean's `lake comparator`), and programs
+  generated from the checked terms;
+- the bot as a GitHub workflow of a project's repository: it gates pull
+  requests, merges what passes, keeps the ledger and publishes the state;
+- claims, a ranked work list, and the commands a contributor or a
+  contributor's agent uses (`work`, `claim`, `check`, `send`);
+- `rave init`, which writes a new project.
+
+It has been exercised by its tests (a toy project with scripted
+contributors, hostile ones included), by live runs on a test repository, and
+by a first pilot project. What it has not had yet: pull requests from forks
+by strangers on a public project; a project that depends on Mathlib run
+through the hosted workflow (that was done by hand); proofs of the core's
+statements, which are checked on generated inputs
+(`RaveCore/Statements.lean`). Lean is the only backend. Who is trusted for
+what is in [DESIGN.md §2](DESIGN.md#2-setting-and-trust).
 
 The idea in four lines:
 
@@ -178,3 +191,7 @@ its pull request. Its claim is the type of `Contrib.P<n>.term`:
     namespace Contrib.P7
     def term : Spec.Pos := ⟨1, by decide⟩
     end Contrib.P7
+
+## Licence
+
+Apache-2.0: see [LICENSE](LICENSE).
