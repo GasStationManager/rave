@@ -1,0 +1,17 @@
+name = "raveVerify"
+defaultTargets = ["RaveVerify"]
+
+# Veil and what it needs (SMT solvers, a temporal logic library) are
+# dependencies of this package only. rave's core, one directory up, imports
+# nothing but Init.
+[[require]]
+name = "veil"
+git = "https://github.com/verse-lab/veil"
+rev = "d618dab314bf67d96f78e1ef226e9b2eb45f9080"
+
+[[require]]
+name = "rave"
+path = ".."
+
+[[lean_lib]]
+name = "RaveVerify"

@@ -41,6 +41,7 @@ whose plan mode is the same idea in hole form.
 | `action.yml` | the bot as a job of a project's repository on GitHub |
 | `tests/` | a toy project and its scripted contributors |
 | `examples/lean/` | the small Lean files behind the design's measured claims |
+| `verify/` | an exploration: a model of the protocol around the core (events, jobs, the move of `main`) in Veil, its safety proved and its liveness model-checked. A package of its own; nothing here depends on it ([verify/README.md](verify/README.md)) |
 | `experiments/codegen/` | an earlier experiment on generating code apart from the build, replaced by `rave-gen` |
 | `experiments/mathlib/` | a project that depends on Mathlib: its roots judged and given programs, by hand (`run.py`) and through the bot (`tests/test_mathlib.py`) |
 
