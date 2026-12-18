@@ -112,6 +112,9 @@ repository's settings. Files already there are left alone.
 newest `v0.*`. A project's workflow names `GasStationManager/rave@v0` and
 gets fixes as they are released; name an exact tag to change versions only by
 hand. `main` is where development happens and is not for a project to follow.
+A release is made by the `release` workflow, started by hand: it tags `main`
+with the version in `rave/__init__.py`, and only if the tests passed on that
+commit; a version that is released is never moved.
 Within a major version the ledger's entries keep their meaning (fields are
 only added), a project's files stay valid, and the commands keep their
 arguments. A contributor's checkout of rave should be of the project's major
