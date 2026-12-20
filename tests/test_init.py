@@ -3,6 +3,7 @@ through the gate as it stands, and its workflow names a released version."""
 
 import contextlib
 import io
+import json
 import tempfile
 import tomllib
 import unittest
@@ -21,8 +22,8 @@ class Init(unittest.TestCase):
             tmp = Path(tmp)
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                self.assertEqual(rave(["init", str(tmp / "sorting"), "--root", "Sorted"]), 0)
-            said, proj = out.getvalue(), tmp / "sorting"
+                self.assertEqual(rave(["init", str(tmp / "sort-things"), "--root", "Sorted"]), 0)
+            said, proj = out.getvalue(), tmp / "sort-things"
             for path in ("rave.toml", "lakefile.toml", "lean-toolchain", "lake-manifest.json", ".gitignore",
                          "Spec/Sorted.lean", ".github/workflows/rave.yml", "README.md", "CONTRIBUTING.md"):
                 self.assertTrue((proj / path).is_file(), path)
@@ -30,7 +31,9 @@ class Init(unittest.TestCase):
             self.assertIn("Workflow permissions", said)
             cfg = tomllib.loads((proj / "rave.toml").read_text())
             self.assertEqual((cfg["roots"], cfg["backend"]), (["Spec.Sorted"], "lean"))
-            self.assertEqual(tomllib.loads((proj / "lakefile.toml").read_text())["name"], "sorting")
+            self.assertEqual(tomllib.loads((proj / "lakefile.toml").read_text())["name"], "sort-things")
+            # Lake reads the manifest's name as a Lean name, so one with a hyphen is quoted there.
+            self.assertEqual(json.loads((proj / "lake-manifest.json").read_text())["name"], "«sort-things»")
             # The workflow uses a released version of rave, the major one of this checkout.
             major = "v" + package.__version__.split(".")[0]
             flow = (proj / ".github/workflows/rave.yml").read_text()

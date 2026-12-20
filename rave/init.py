@@ -153,6 +153,8 @@ def init(dir: Path | str, name: str | None = None, root: str = "Example") -> lis
     name = name or dir.resolve().name
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", name):
         raise ShellError(f"a project's name is letters, digits, - and _, starting with a letter: {name}")
+    # Lake reads the manifest's name as a Lean name: one with `-` in it is written quoted.
+    lake_name = name if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) else f"«{name}»"
     if not re.fullmatch(r"[A-Z][A-Za-z0-9_]*", root):
         raise ShellError(f"a root is named like a type, in one word: {root}")
     if (dir / "rave.toml").exists():
@@ -164,7 +166,8 @@ def init(dir: Path | str, name: str | None = None, root: str = "Example") -> lis
         "lakefile.toml": LAKE.format(name=name),
         "lean-toolchain": (HERE / "lean-toolchain").read_text(),
         "lake-manifest.json": json.dumps({"version": "1.3.0", "packagesDir": ".lake/packages", "packages": [],
-                                          "name": name, "lakeDir": ".lake", "fixedToolchain": False}, indent=1) + "\n",
+                                          "name": lake_name, "lakeDir": ".lake", "fixedToolchain": False},
+                                         indent=1, ensure_ascii=False) + "\n",
         ".gitignore": ".lake/\n",
         f"Spec/{root}.lean": SPEC.format(root=root),
         ".github/workflows/rave.yml": workflow,
