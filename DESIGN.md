@@ -968,7 +968,19 @@ What the real service showed and the stand-in had not:
 - A contribution whose build depends on the machine. It was merged, and
   main then built on the runner and nowhere else (§6.8).
 
-Not run: pull requests from forks, a branch rule that lets only the job
+Pull requests from a fork, by an account with no rights on the project,
+have run on a public example project: a fill was accepted and merged, and
+a pull request that also changed the specification and the workflow was
+refused (`not_added`), the step it added to the workflow never running,
+since the job takes its workflow from main. One thing was found. GitHub
+blocks `pull_request_target` in public repositories by default, so the
+first run ended as "Startup failure" with no job; the owner allows the
+workflow's events with an Actions policy (`rave init` says how). A project
+is therefore not gated until its owner has done that once, and a run that
+failed to start is not started again by itself: the pull request has to
+get a new event (a push, or draft and ready again).
+
+Not run: a branch rule that lets only the job
 push to main, and a project with dependencies (§6.3), which must be
 prepared in the job before the action runs. Known gap: the gate and the
 push run in one job, where two jobs would keep the token off the machine
@@ -2114,7 +2126,7 @@ the Lean kernel and compiler, the strong-tier tools, GitHub.
    from the recorded contribution ids alone. Comparator accepts a definition
    that is not a proposition, which the design depended on.
 3. **The bot as a CI job** (§6.7). Built, and run on real pull requests
-   of a test repository. Open: forks, dependencies, and a main that does
+   of a test repository, and from a fork of a public one. Open: dependencies, and a main that does
    not build (§12, item 14).
 4. **The state of the project, published** (§8.1), with claims (§8.2),
    the contributor's commands (§8.3), the ranking and the doubt number

@@ -18,8 +18,11 @@ accepted because a checker accepts it, not because anyone trusts its author.
 
 It has been exercised by its tests (a toy project with scripted
 contributors, hostile ones included), by live runs on a test repository, and
-by a first pilot project. What it has not had yet: pull requests from forks
-by strangers on a public project; a project that depends on Mathlib run
+by a first pilot project, and by pull requests from a stranger's fork on a
+public example project
+([rave-example](https://github.com/GasStationManager/rave-example): one
+accepted and merged, one that also changed the specification and the
+workflow refused). What it has not had yet: a project that depends on Mathlib run
 through the hosted workflow (that was done by hand); proofs of the core's
 statements, which are checked on generated inputs
 (`RaveCore/Statements.lean`). Lean is the only backend. Who is trusted for
@@ -111,8 +114,15 @@ draft pull request with the line `Claims: <interface>` in its description:
 the page shows it, a draft is not gated, and its number is the one the
 contribution will have (DESIGN §8.2). When a merged contribution is found not to build, or
 is removed, the job says so on the pull request it came in. This has run on real pull requests of a test
-repository; pull requests from forks and projects with dependencies have
-not (DESIGN §6.7).
+repository and on pull requests from a fork of a public one; projects with
+dependencies have not (DESIGN §6.7).
+
+A public repository needs one more setting. GitHub blocks the event the gate
+runs on (`pull_request_target`) in public repositories unless the owner
+allows it: under Settings, Actions, Policies, an active policy for
+`.github/workflows/rave.yml` that allows the events `pull_request_target`,
+`workflow_dispatch` and `schedule`. Without it a pull request's run ends as
+"Startup failure" and nothing is gated. `rave init` prints the steps.
 
 **Starting a project.** `python3 -m rave init DIR --root Sorted` writes what a
 project starts from: `rave.toml` with one root, `Spec/Sorted.lean` to replace

@@ -191,7 +191,20 @@ Next:
   3. In that repository's settings, Actions > General > Workflow permissions:
      "Read and write permissions". The workflow merges accepted pull requests and
      keeps the ledger (branch rave-ledger) and the state (branch rave-state).
-  4. Protect `main` so that only the workflow's pushes move it (a ruleset that
+  4. If the repository is public: allow the workflow's events. GitHub blocks the
+     event `pull_request_target` in public repositories unless the owner says
+     otherwise, and the gate runs on it; without this, a pull request's run ends
+     as "Startup failure". Settings > Actions > Policies: a policy that is active,
+     for the workflow .github/workflows/rave.yml, with a "Restrict events" rule
+     that allows pull_request_target, workflow_dispatch and schedule. Or, with gh:
+       gh api -X POST repos/OWNER/REPO/actions/policies \\
+         -H "X-GitHub-Api-Version: 2026-03-10" --input - <<'JSON'
+       {{"name": "rave gate", "enforcement": "active",
+        "conditions": {{"workflow_path": {{"include": [".github/workflows/rave.yml"], "exclude": []}}}},
+        "rules": [{{"type": "restrict_action_events", "parameters":
+          {{"allowed_events": ["pull_request_target", "workflow_dispatch", "schedule"]}}}}]}}
+       JSON
+  5. Protect `main` so that only the workflow's pushes move it (a ruleset that
      blocks direct pushes, with the Actions app allowed to bypass).
 The first pull request, or "Run workflow" on the rave workflow, writes the state.
 '''
