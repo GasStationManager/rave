@@ -3,6 +3,7 @@ import RaveCore.Status
 import RaveCore.Rank
 import RaveCore.Link
 import RaveCore.Gate
+import RaveCore.Hold
 import RaveCore.Defaults
 import RaveCore.Statements
 import RaveCore.Checks

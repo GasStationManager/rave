@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -89,6 +91,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--since", metavar="TIME", help="the time of the event that asks for this; if the ledger "
                                                    "has this commit merged, or judged on this main after "
                                                    "that time, nothing is done")
+    p.add_argument("--merge-facts", metavar="CMD",
+                   help="for a project that holds merges ([merge] in rave.toml): a command that prints what the "
+                        "hosting service has for the pull request RAVE_PR at the commit RAVE_HEAD, as JSON "
+                        '{"checks": [{"name", "status", "conclusion"}, ...oldest first], "labels": [...]}')
+    p.add_argument("--resume", action="store_true",
+                   help="for an event that may have lifted a hold and changes nothing else: do nothing if this "
+                        "commit is merged or was refused")
+    p.add_argument("--past-holds", action="store_true", help="a maintainer's word: merge what the gate accepts, held or not")
     p.add_argument("--author", help="whose pull request it is, where the hosting service "
                                     "hands out the numbers")
     p = bot_cmd("status", "what is solved, open, refuted")
@@ -214,6 +224,28 @@ def contributor(a: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def merge_facts(cmd: str, pr: int, head: str) -> dict:
+    """Run the command that reads the hosting service, and take its answer."""
+    r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=300,
+                       env={**os.environ, "RAVE_PR": str(pr), "RAVE_HEAD": head})
+    if r.returncode != 0:
+        raise ShellError(f"the command that reads checks and labels failed ({r.returncode}): {r.stderr.strip()[-500:]}")
+    try:
+        facts = json.loads(r.stdout)
+        return {"checks": list(facts.get("checks", [])), "labels": list(facts.get("labels", []))}
+    except (ValueError, AttributeError, TypeError) as e:
+        raise ShellError(f"the command that reads checks and labels did not print what was asked: {e}")
+
+
+def hold_text(r: dict) -> str:
+    """One reason for a hold, in words."""
+    return {"check_missing": "the check `{check}` has not run for this commit",
+            "check_running": "the check `{check}` is still running",
+            "check_failed": "the check `{check}` did not succeed ({conclusion})",
+            "label": "the label `{label}` holds it",
+            "unread": "the checks and labels could not be read"}.get(r.get("code"), "{code}").format(**r)
+
+
 def run(a: argparse.Namespace, bot: Bot) -> int:
     """Carry out a bot command and print its result."""
     if a.cmd == "open":
@@ -222,8 +254,14 @@ def run(a: argparse.Namespace, bot: Bot) -> int:
     elif a.cmd == "submit":
         if a.author:
             bot.open_pr(a.author, a.pr)
-        out = bot.submit(a.pr, a.head, dry_run=a.dry_run, since=a.since)
+        if a.merge_facts:
+            bot.merge_facts = lambda pr, head: merge_facts(a.merge_facts, pr, head)
+        out = bot.submit(a.pr, a.head, dry_run=a.dry_run, since=a.since, resume=a.resume, past_holds=a.past_holds)
         text = out["decision"] + (f": {out['code']} {out['detail']}" if out["decision"] == "refuse" else "")
+        if out["decision"] == "held":
+            text = "accepted, and held: " + "; ".join(hold_text(r) for r in out["reasons"])
+        if out["decision"] == "idle":
+            text = "merged or refused already, and nothing that could change that: nothing done"
         if out["decision"] == "answered":
             text = f"answered already by ledger entry {out['by']} ({out['was']}): nothing done"
         if out.get("commit"):
@@ -260,7 +298,7 @@ def run(a: argparse.Namespace, bot: Bot) -> int:
         text = "removed: " + (", ".join(f"P{i}" for i in out["removed"]) or "nothing")
     print(json.dumps(out, indent=2) if a.json else text)
     if a.cmd == "submit":
-        return 0 if out["decision"] in ("accept", "answered") else 1
+        return 0 if out["decision"] in ("accept", "answered", "held", "idle") else 1
     if a.cmd in ("link", "program"):
         return 0 if out["ok"] else 1
     return 0

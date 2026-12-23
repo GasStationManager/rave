@@ -27,6 +27,10 @@ def optField {α} [FromJson α] (j : Json) (k : String) : Except String (Option 
 instance : FromJson Change where
   fromJson? j := return { path := ← field j "path", status := ← field j "status", mode := ← field j "mode" }
 
+instance : FromJson CheckRun where
+  fromJson? j := return { name := ← field j "name", status := ← fieldD j "status" "",
+                          conclusion := ← fieldD j "conclusion" "" }
+
 instance : FromJson Atom where
   fromJson? j := return { const := ← optField j "const" }
 
@@ -199,6 +203,22 @@ def handle (j : Json) : Except String Json := do
     let files : List String ← fieldD j "base_files" []
     let ids : List Nat := ((← fieldD j "ids" ([] : List Nat)) ++ prsOf (← fieldD j "missing" [])).eraseDups
     return Json.mkObj [("removed", toJson ids), ("paths", toJson (removePaths files ids))]
+  | "hold" =>
+    -- After the gate accepted and before main moves: is it merged now?
+    let rule : MergeRule := {
+      requireChecks := ← fieldD (← fieldD j "merge" (Json.mkObj [])) "require_checks" [],
+      holdLabels := ← fieldD (← fieldD j "merge" (Json.mkObj [])) "hold_labels" [] }
+    let runs : List CheckRun ← fieldD j "checks" []
+    let labels : List String ← fieldD j "labels" []
+    let past : Bool ← fieldD j "past_holds" false
+    let reasons := holdReasons rule runs labels
+    return Json.mkObj [("merge", mergeNow rule runs labels past),
+      ("asks", !(rule.requireChecks.isEmpty && rule.holdLabels.isEmpty)),
+      ("reasons", toJson (reasons.map fun
+        | .checkMissing n => Json.mkObj [("code", "check_missing"), ("check", n)]
+        | .checkRunning n => Json.mkObj [("code", "check_running"), ("check", n)]
+        | .checkFailed n c => Json.mkObj [("code", "check_failed"), ("check", n), ("conclusion", c)]
+        | .label n => Json.mkObj [("code", "label"), ("label", n)]))]
   | "selfcheck" =>
     let r := Fuzz.run (← fieldD j "seed" 1) (← fieldD j "n" 1000)
     return Json.mkObj [("ok", r.failures.isEmpty), ("failures", toJson r.failures),

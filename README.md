@@ -117,11 +117,19 @@ is removed, the job says so on the pull request it came in. This has run on real
 repository and on pull requests from a fork of a public one; projects with
 dependencies have not (DESIGN §6.7).
 
+A project may hold what the gate accepts until a check of its own has
+succeeded for that commit, or while a label is set: `[merge]` in
+`rave.toml`, with `require_checks` (jobs of the project's workflows, by
+name) and `hold_labels`. A held pull request is told why, and is merged
+when the check passes or the label goes; a maintainer can go past a hold by
+running the gate by hand with `past-holds` (DESIGN §6.9).
+
 A public repository needs one more setting. GitHub blocks the event the gate
 runs on (`pull_request_target`) in public repositories unless the owner
 allows it: under Settings, Actions, Policies, an active policy for
 `.github/workflows/rave.yml` that allows the events `pull_request_target`,
-`workflow_dispatch` and `schedule`. Without it a pull request's run ends as
+`workflow_dispatch` and `schedule` (and `workflow_run`, if the workflow
+names a check to wait for). Without it a pull request's run ends as
 "Startup failure" and nothing is gated. `rave init` prints the steps.
 
 **Starting a project.** `python3 -m rave init DIR --root Sorted` writes what a

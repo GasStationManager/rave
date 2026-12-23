@@ -7,6 +7,7 @@ a job whose clone has not seen the newer main."""
 import contextlib
 import io
 import json
+import shutil
 import os
 import subprocess
 import tempfile
@@ -120,8 +121,10 @@ class Answered(ProjectCase):
 FAKE_RAVE = """import json, os, sys
 with open(os.environ["FAKE_LOG"], "a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\\n")
-print(json.dumps({"decision": os.environ.get("FAKE_DECISION", "refuse"), "by": 5, "was": "refuse"}))
-sys.exit(0 if os.environ.get("FAKE_DECISION") in ("accept", "answered") else 1)
+print(json.dumps({"decision": os.environ.get("FAKE_DECISION", "refuse"), "by": 5, "was": "refuse",
+                  "reasons": [{"code": "check_running", "check": "screen"}],
+                  "repeat": os.environ.get("FAKE_REPEAT") == "1"}))
+sys.exit(0 if os.environ.get("FAKE_DECISION") in ("accept", "answered", "held", "idle") else 1)
 """
 
 
@@ -140,6 +143,8 @@ class ActionGate(unittest.TestCase):
         (tmp / "run.sh").write_text("\n".join(l[8:] for l in lines[start:end]) + "\n")
         (tmp / "action" / "rave").mkdir(parents=True)
         (tmp / "action" / "rave" / "__main__.py").write_text(FAKE_RAVE)
+        (tmp / "action" / ".github").mkdir()
+        shutil.copy(Path(__file__).parent.parent / ".github" / "report.py", tmp / "action" / ".github")
         git = lambda *a: subprocess.run(["git", *a], check=True, capture_output=True).stdout.decode().strip()
         git("init", "-q", "--bare", "-b", "main", str(tmp / "origin.git"))
         git("clone", "-q", str(tmp / "origin.git"), str(tmp / "hub"))
@@ -147,6 +152,8 @@ class ActionGate(unittest.TestCase):
         c("commit", "-q", "--allow-empty", "-m", "one"); cls.one = c("rev-parse", "HEAD")
         c("commit", "-q", "--allow-empty", "-m", "two"); cls.two = c("rev-parse", "HEAD")
         c("push", "-q", "origin", f"{cls.two}:refs/pull/7/head")
+        c("push", "-q", "origin", f"{cls.two}:refs/pull/8/head")     # a second pull request at the same commit
+        c("push", "-q", "origin", f"{cls.one}:refs/pull/9/head")
 
     @classmethod
     def tearDownClass(cls):
@@ -159,7 +166,8 @@ class ActionGate(unittest.TestCase):
         r = subprocess.run(["bash", str(self.tmp / "run.sh")], capture_output=True, text=True, env={
             **os.environ, "COMMAND": "gate", "HUB": str(self.tmp / "hub"), "PR": "7", "AUTHOR": "carol", "HEAD": head,
             "RUNNER_TEMP": str(self.tmp), "GITHUB_ACTION_PATH": str(self.tmp / "action"), "STATE_BRANCH": "",
-            "GITHUB_OUTPUT": str(self.tmp / "output"), "FAKE_LOG": str(log), "DEPS": "", **env})
+            "GITHUB_OUTPUT": str(self.tmp / "output"), "GITHUB_STEP_SUMMARY": str(self.tmp / "summary"),
+            "COMMENT": "false", "FAKE_LOG": str(log), "DEPS": "", **env})
         asked = [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
         return r.returncode, r.stdout + r.stderr, [a for a in asked if a[:1] == ["submit"]]
 
@@ -199,6 +207,58 @@ class ActionGate(unittest.TestCase):
         rc, text, asked = self.job(one)
         self.assertEqual((rc, asked), (0, []), text)
         self.assertIn("has moved past", text)
+
+    def test_holds(self):
+        two = self.two
+        ready = {"NOW_STATE": "open", "NOW_DRAFT": "false"}
+        output = lambda: (self.tmp / "output").read_text()
+        # The bot is always told how to read checks and labels; it asks only if the project holds merges.
+        rc, text, asked = self.job(two, **ready, FAKE_DECISION="held")
+        self.assertEqual((rc, len(asked)), (0, 1), text)                # held is no failure of the job
+        self.assertIn("merge_facts.py", self.flag(asked[0], "--merge-facts"))
+        self.assertNotIn("--resume", asked[0]); self.assertNotIn("--past-holds", asked[0])
+        self.assertIn("decision=held", output()); self.assertNotIn("quiet=true", output())
+        # Held again for the same reasons: decided, and not said twice.
+        rc, text, asked = self.job(two, **ready, FAKE_DECISION="held", FAKE_REPEAT="1")
+        self.assertIn("quiet=true", output())
+        # A label set or taken off: gated only if held. Not held: nothing decided, nothing said.
+        rc, text, asked = self.job(two, **ready, RESUME="1", FAKE_DECISION="idle")
+        self.assertEqual(rc, 0, text)
+        self.assertIn("--resume", asked[0])
+        self.assertIn("merged or refused already", text); self.assertNotIn("decision=", output())
+        # By hand: no commit and no author named; the head as it is, and who the service says.
+        rc, text, asked = self.job("", **ready, AUTHOR="", NOW_AUTHOR="dave", PAST_HOLDS="1", FAKE_DECISION="accept")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual((self.flag(asked[0], "--head"), self.flag(asked[0], "--author")), (two, "dave"))
+        self.assertIn("--past-holds", asked[0])
+        rc, text, asked = self.job("", AUTHOR="", NOW_AUTHOR="")
+        self.assertEqual((rc, asked), (2, []), text)
+
+    def test_a_check_finished(self):
+        one, two = self.one, self.two
+        pull = lambda n, head, **more: json.dumps({"number": n, "user": f"user{n}", "state": "open", "draft": False,
+                                                   "head": head, **more})
+        (self.tmp / "rave-pulls.jsonl").write_text("\n".join([
+            pull(7, two), pull(8, two), pull(9, one), pull(10, two, draft=True), pull(11, two, state="closed"),
+            pull(12, two)]) + "\n")                                    # 12: the list is stale, it has no such ref
+        rc, text, asked = self.job(two, COMMAND="resume", FAKE_DECISION="held")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual([(self.flag(a, "--pr"), self.flag(a, "--author"), self.flag(a, "--head")) for a in asked],
+                         [("7", "user7", two), ("8", "user8", two)])
+        self.assertTrue(all("--resume" in a and "--merge-facts" in a for a in asked))
+        self.assertIn("accepted by the gate, and held: the check `screen` is still running",
+                      (self.tmp / "summary").read_text())
+        self.assertIn("decision=idle", (self.tmp / "output").read_text())    # main did not move
+        (self.tmp / "summary").write_text("")
+        rc, text, asked = self.job(two, COMMAND="resume", FAKE_DECISION="accept")
+        self.assertIn("decision=accept", (self.tmp / "output").read_text())
+        (self.tmp / "summary").write_text("")
+        rc, text, asked = self.job(two, COMMAND="resume", FAKE_DECISION="idle")
+        self.assertEqual((rc, len(asked)), (0, 2), text)
+        self.assertEqual((self.tmp / "summary").read_text(), "")
+        (self.tmp / "rave-pulls.jsonl").unlink()
+        rc, text, asked = self.job(two, COMMAND="resume")
+        self.assertEqual((rc, asked), (2, []), text)
 
 
 if __name__ == "__main__":

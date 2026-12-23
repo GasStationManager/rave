@@ -5,11 +5,11 @@
 # and are built only inside the sandbox, which has no network, none of the
 # job's environment and none of its files but the tree being built.
 name: rave
-description: Gate a pull request of a rave project and merge it if accepted; link a root; excise a contribution; print the status; publish the state.
+description: Gate a pull request of a rave project and merge it if accepted; look again at a held one; link a root; excise a contribution; print the status; publish the state.
 
 inputs:
   command:
-    description: gate, link, excise, status or state (publish the project's state and nothing else)
+    description: gate, resume (a check finished for the commit `head`; gate the open pull requests at it that are held or were never judged), link, excise, status or state (publish the project's state and nothing else)
     default: gate
   hub:
     description: A clone of the project whose remote `origin` is the shared repository
@@ -21,8 +21,14 @@ inputs:
     description: The account the pull request is from (gate)
     default: ${{ github.event.pull_request.user.login }}
   head:
-    description: The commit to gate (gate)
+    description: The commit to gate (gate; by hand it may be left out, and the pull request's head is gated); the commit a check finished for (resume)
     default: ${{ github.event.pull_request.head.sha }}
+  resume:
+    description: For an event that may have lifted a hold and changes nothing else (a label set or taken off). Nothing is done if the commit is merged or was refused. Those two events are taken so without this
+    default: "false"
+  past-holds:
+    description: A maintainer's word, for a gate run by hand. What the gate accepts is merged whatever the project's `[merge]` section holds it for
+    default: "false"
   root:
     description: The root to link (link)
   reason:
@@ -44,7 +50,7 @@ inputs:
 
 outputs:
   decision:
-    description: accept or refuse (gate); ok or failed (link, excise)
+    description: accept, refuse or held (gate); ok or failed (link, excise)
     value: ${{ steps.run.outputs.decision }}
   state:
     description: The bot's directory in this job; a link leaves its program under programs/
@@ -109,7 +115,7 @@ runs:
       run: |
         # The open ones, and the hundred closed last: a closed one may say that
         # its author looked for a refutation and found none.
-        fields='.[] | {number, draft, title, body, user: .user.login, updated_at, state} | tojson'
+        fields='.[] | {number, draft, title, body, user: .user.login, updated_at, state, head: .head.sha} | tojson'
         { gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" --jq "$fields" &&
           gh api "repos/$GITHUB_REPOSITORY/pulls?state=closed&sort=updated&direction=desc&per_page=100" --jq "$fields"
         } > "$RUNNER_TEMP/rave-pulls.jsonl" || {
@@ -122,16 +128,18 @@ runs:
     # seconds apart gave one run "a draft" and the other the commit before
     # the push, so that neither gated. What is gated is the pull request as
     # it is when the job runs. (Not for a job that names a pull request
-    # other than the event's.)
+    # other than the event's, or a commit with no event. A gate run by hand
+    # names a pull request and no commit: it is read here, with who it is
+    # from, and its head as it is gets gated.)
     - name: The pull request now
       id: now
-      if: inputs.command == 'gate' && github.event.pull_request.number && format('{0}', github.event.pull_request.number) == inputs.pr
+      if: inputs.command == 'gate' && (github.event.pull_request.number && format('{0}', github.event.pull_request.number) == inputs.pr || !github.event.pull_request.number && inputs.head == '')
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
         PR: ${{ inputs.pr }}
       run: |
-        gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '"state=\(.state)", "draft=\(.draft)"' >> "$GITHUB_OUTPUT" \
+        gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '"state=\(.state)", "draft=\(.draft)", "author=\(.user.login)"' >> "$GITHUB_OUTPUT" \
           || echo "::warning::rave: pull request $PR could not be read; it is gated as the event describes it"
 
     - name: Run
@@ -140,6 +148,13 @@ runs:
       env:
         NOW_STATE: ${{ steps.now.outputs.state }}
         NOW_DRAFT: ${{ steps.now.outputs.draft }}
+        NOW_AUTHOR: ${{ steps.now.outputs.author }}
+        # A label set or taken off can lift a hold and changes nothing else.
+        RESUME: ${{ (inputs.resume == 'true' || github.event.action == 'labeled' || github.event.action == 'unlabeled') && '1' || '' }}
+        PAST_HOLDS: ${{ inputs.past-holds == 'true' && '1' || '' }}
+        GH_TOKEN: ${{ inputs.token }}   # for what a project's [merge] section asks about: checks and labels
+        COMMENT: ${{ inputs.comment }}
+        RAVE_STATE_URL: ${{ inputs.state-branch != '' && format('{0}/{1}/tree/{2}', github.server_url, github.repository, inputs.state-branch) || '' }}
         SINCE: ${{ steps.now.outputs.state && github.run_attempt == 1 && github.event.pull_request.updated_at || '' }}   # a job run again by hand gates again
         COMMAND: ${{ inputs.command }}
         HUB: ${{ inputs.hub }}
@@ -158,10 +173,16 @@ runs:
         echo "state=$state" >> "$GITHUB_OUTPUT"
         cd "$GITHUB_ACTION_PATH"
         bot=(--hub "$HUB" --state "$state" --remote origin --written "$RUNNER_TEMP/rave-written.json" ${DEPS:+--deps "$DEPS"})
+        # What a project that holds merges asks about is read after the gate
+        # accepted, for the commit it accepted, and just before main moves.
+        facts="python3 '$GITHUB_ACTION_PATH/.github/merge_facts.py'"
+        decided() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["decision"])' "$1" 2>/dev/null || echo error; }
         case "$COMMAND" in
           gate)
             git -C "$HUB" fetch -q origin "+refs/pull/$PR/head:refs/rave/pr/$PR" || exit 2
             there=$(git -C "$HUB" rev-parse "refs/rave/pr/$PR")
+            HEAD=${HEAD:-$there}; AUTHOR=${AUTHOR:-$NOW_AUTHOR}
+            [ -n "$AUTHOR" ] || { echo "::error::rave: who pull request $PR is from could not be read"; exit 2; }
             if [ -z "$NOW_STATE" ]; then
               # Not read from the service: the commit named is the one to gate.
               if [ "$there" != "$HEAD" ]; then
@@ -177,12 +198,50 @@ runs:
               echo "::notice::pull request $PR has moved past $HEAD since the event; gating its head now, $there"
               HEAD=$there
             fi
-            python3 -m rave submit "${bot[@]}" --pr "$PR" --author "$AUTHOR" --head "$HEAD" ${SINCE:+--since "$SINCE"} --json > "$out"; rc=$?
-            decision=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["decision"])' "$out" 2>/dev/null || echo error)
+            python3 -m rave submit "${bot[@]}" --pr "$PR" --author "$AUTHOR" --head "$HEAD" ${SINCE:+--since "$SINCE"} \
+              --merge-facts "$facts" ${RESUME:+--resume} ${PAST_HOLDS:+--past-holds} --json > "$out"; rc=$?
+            decision=$(decided "$out")
+            if [ "$decision" = idle ]; then
+              echo "::notice::pull request $PR at $HEAD is merged or refused already: nothing to do"
+              exit 0
+            fi
+            # Held as before, for the same reasons: said once already.
+            python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("repeat") else 1)' "$out" 2>/dev/null \
+              && echo "quiet=true" >> "$GITHUB_OUTPUT"
             if [ "$decision" = answered ]; then
               echo "::notice::pull request $PR at $HEAD: $(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print("ledger entry %s answers this already (%s)" % (r["by"], r["was"]))' "$out")"
               exit 0
             fi
+            ;;
+          resume)
+            # A check finished for the commit $HEAD. Each open pull request whose head that is
+            # is gated again, unless it was refused: a hold may have lifted.
+            rc=0; decision=idle
+            [ -f "$RUNNER_TEMP/rave-pulls.jsonl" ] || { echo "::error::rave: the open pull requests could not be read"; exit 2; }
+            python3 - "$RUNNER_TEMP/rave-pulls.jsonl" "$HEAD" > "$RUNNER_TEMP/rave-resume.txt" <<'PY'
+        import json, sys
+        for line in open(sys.argv[1]):
+            p = json.loads(line)
+            if p.get("state") == "open" and not p.get("draft") and p.get("head") == sys.argv[2]:
+                print(p["number"], p["user"])
+        PY
+            while read -r n who; do
+              git -C "$HUB" fetch -q origin "+refs/pull/$n/head:refs/rave/pr/$n" || continue
+              [ "$(git -C "$HUB" rev-parse "refs/rave/pr/$n")" = "$HEAD" ] || continue    # it has moved since
+              one="$RUNNER_TEMP/rave-result-$n.json"
+              python3 -m rave submit "${bot[@]}" --pr "$n" --author "$who" --head "$HEAD" --resume --merge-facts "$facts" --json > "$one"; r=$?
+              d=$(decided "$one")
+              [ $r -eq 0 ] || rc=$r
+              case "$d" in idle|answered) echo "::notice::pull request $n at $HEAD is merged or refused already: nothing to do"; continue ;; esac
+              [ "$d" = accept ] && decision=accept
+              python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("repeat") else 1)' "$one" 2>/dev/null && continue
+              python3 "$GITHUB_ACTION_PATH/.github/report.py" "$one" > "$one.md"
+              cat "$one.md" >> "$GITHUB_STEP_SUMMARY"
+              if [ "$COMMENT" = true ]; then
+                gh api "repos/$GITHUB_REPOSITORY/issues/$n/comments" -F body=@"$one.md" --silent \
+                  || echo "::warning::rave: the comment on pull request $n could not be posted"
+              fi
+            done < "$RUNNER_TEMP/rave-resume.txt"
             ;;
           link)
             python3 -m rave link "${bot[@]}" --root "$ROOT" --level "$LEVEL" | tee -a "$GITHUB_STEP_SUMMARY"; rc=${PIPESTATUS[0]}
@@ -204,7 +263,7 @@ runs:
         esac
         echo "decision=$decision" >> "$GITHUB_OUTPUT"
         # The state of the project, for people and agents: after anything that may have moved main.
-        if [ $rc -eq 0 ] && [ -n "$STATE_BRANCH" ] && { [ "$COMMAND" != gate ] || [ "$decision" = accept ]; }; then
+        if [ $rc -eq 0 ] && [ -n "$STATE_BRANCH" ] && { { [ "$COMMAND" != gate ] && [ "$COMMAND" != resume ]; } || [ "$decision" = accept ]; }; then
           pulls="$RUNNER_TEMP/rave-pulls.jsonl"; [ -f "$pulls" ] || pulls=
           python3 -m rave blueprint "${bot[@]}" --publish --state-branch "$STATE_BRANCH" --repository "$GITHUB_REPOSITORY" \
             ${pulls:+--pulls "$pulls"} > "$RUNNER_TEMP/rave-blueprint.md" \
@@ -217,7 +276,7 @@ runs:
         exit $rc
 
     - name: Report
-      if: always() && inputs.command == 'gate' && steps.run.outputs.decision != ''
+      if: always() && inputs.command == 'gate' && steps.run.outputs.decision != '' && steps.run.outputs.quiet != 'true'
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}

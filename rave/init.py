@@ -31,6 +31,10 @@ import_roots = ["Init", "Std"]   # what a contribution may import besides the pr
 #
 # [doubts]                       # work to refute one; small means doubtful (default: computed)
 # "Spec.{root}" = 5
+#
+# [merge]                        # what the gate accepts is merged at once, unless:
+# require_checks = ["screen"]    # jobs of this repository's workflows that must have succeeded for the commit
+# hold_labels = ["review:hold"]  # labels that hold a pull request while they are set
 '''
 
 LAKE = '''name = "{name}"
@@ -196,7 +200,8 @@ Next:
      otherwise, and the gate runs on it; without this, a pull request's run ends
      as "Startup failure". Settings > Actions > Policies: a policy that is active,
      for the workflow .github/workflows/rave.yml, with a "Restrict events" rule
-     that allows pull_request_target, workflow_dispatch and schedule. (The same
+     that allows pull_request_target, workflow_dispatch and schedule (and
+     workflow_run, if you name a check to wait for in the workflow). (The same
      can be done with the REST API: repos/OWNER/REPO/actions/policies.)
   5. Protect `main` so that only the workflow's pushes move it (a ruleset that
      blocks direct pushes, with the Actions app allowed to bypass).

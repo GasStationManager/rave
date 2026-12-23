@@ -13,20 +13,30 @@ name: rave
 
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited, closed]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited, closed, labeled, unlabeled]
   workflow_dispatch:
     inputs:
       command:
         description: What to do
         type: choice
-        options: [status, link, excise]
+        options: [status, link, excise, gate]
         default: status
       root:
         description: "link: the root, for example Spec.PayAll"
       pr:
-        description: "excise: the number of the contribution to remove, or the word broken for every one that does not build"
+        description: "excise: the number of the contribution to remove, or the word broken for every one that does not build. gate: the pull request's number"
       reason:
         description: "excise: why"
+      past-holds:
+        description: "gate: merge what the gate accepts whatever [merge] in rave.toml holds it for (a maintainer's word)"
+        type: boolean
+        default: false
+  # For a project that holds merges until a check of its own has succeeded
+  # (`[merge] require_checks` in rave.toml): name the workflow that check is a
+  # job of, so that a pull request held for it goes on when it finishes.
+  # workflow_run:
+  #   workflows: ["screen"]
+  #   types: [completed]
   # A pull request's job may read what the service keeps between jobs (the
   # toolchain, rave's build, builds of main) and may not write it. This run
   # writes it.
@@ -36,6 +46,7 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  checks: read          # what [merge] in rave.toml asks about, if the project has one
 
 # One gate per pull request at a time; a newer event of the same pull request
 # takes the place of one still waiting. Jobs of different pull requests run
@@ -44,18 +55,24 @@ permissions:
 # one of them never takes the place of a gate that is waiting.
 # Which job runs is chosen from the event, which is a snapshot; the gate's job
 # then reads the pull request as it is and gates its head if it is ready.
+# A label set or taken off is in the pull request's group too: if it takes
+# the place of a push that was waiting, it gates what the push would have.
+# A check that finished is a group per commit, and a gate by hand one per
+# pull request, so that neither is lost behind another run by hand.
 concurrency:
   group: >-
-    rave-${{ github.event_name != 'pull_request_target' && 'by-hand'
+    rave-${{ github.event_name == 'workflow_run' && format('check-{0}', github.event.workflow_run.head_sha)
+    || github.event_name == 'workflow_dispatch' && inputs.command == 'gate' && format('hand-{0}', inputs.pr)
+    || github.event_name != 'pull_request_target' && 'by-hand'
     || !github.event.pull_request.draft
-    && contains(fromJSON('["opened", "synchronize", "reopened", "ready_for_review"]'), github.event.action)
+    && contains(fromJSON('["opened", "synchronize", "reopened", "ready_for_review", "labeled", "unlabeled"]'), github.event.action)
     && github.event.pull_request.number || 'claims' }}
 
 jobs:
   gate:
     if: >-
       github.event_name == 'pull_request_target' && !github.event.pull_request.draft
-      && contains(fromJSON('["opened", "synchronize", "reopened", "ready_for_review"]'), github.event.action)
+      && contains(fromJSON('["opened", "synchronize", "reopened", "ready_for_review", "labeled", "unlabeled"]'), github.event.action)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -90,6 +107,18 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # A check that a held pull request waits for has finished.
+      - uses: GasStationManager/rave@v0
+        if: github.event_name == 'workflow_run'
+        with:
+          command: resume
+          head: ${{ github.event.workflow_run.head_sha }}
+      # A pull request gated by hand: as it is now, whatever event was lost.
+      - uses: GasStationManager/rave@v0
+        if: inputs.command == 'gate'
+        with:
+          pr: ${{ inputs.pr }}
+          past-holds: ${{ inputs.past-holds }}
       - uses: GasStationManager/rave@v0
         if: inputs.command == 'link' || inputs.command == 'excise'
         id: act

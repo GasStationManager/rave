@@ -46,6 +46,11 @@ class Bot:
         self.written: list[dict] = []
         #: Called with the PR number after the gate and before the merge.
         self.before_merge = lambda pr: None
+        #: How to read what a project's `[merge]` section asks about: called
+        #: with the pull request and the commit after the gate accepted,
+        #: answers {"checks": [...], "labels": [...]} as the hosting service
+        #: has them now, a check's runs oldest first. None: this bot cannot.
+        self.merge_facts = None
 
     @contextlib.contextmanager
     def _lock(self, name: str):
@@ -275,15 +280,43 @@ class Bot:
                 continue
             if e["event"] == "merged":
                 return e
+            if e["event"] == "held":
+                # Accepted and waiting. What it waits for is outside the
+                # ledger and may have changed: that is no answer.
+                return None
             if e["event"] == "gate" and not e.get("dry_run") and e.get("base") == main and at(e["time"]) >= at(since):
                 return e
         return None
 
-    def submit(self, pr: int, head: str, dry_run: bool = False, since: str | None = None) -> dict:
+    def last_word(self, pr: int, head: str) -> dict | None:
+        """The ledger's newest entry on `head` of `pr`: merged, held, or a
+        gate's decision. None if it was never judged."""
+        for e in reversed(self.ledger()):
+            if e.get("pr") == pr and e.get("head") == head and \
+                    (e["event"] in ("merged", "held") or e["event"] == "gate" and not e.get("dry_run")):
+                return e
+        return None
+
+    def submit(self, pr: int, head: str, dry_run: bool = False, since: str | None = None,
+               resume: bool = False, past_holds: bool = False) -> dict:
         """Gate `head` as pull request `pr` and, if accepted, merge exactly
         the tree that was checked. With `since`, the time of the event that
-        asks for it, nothing is done if the ledger answers it already."""
+        asks for it, nothing is done if the ledger answers it already.
+
+        A project may hold an accepted contribution (`[merge]` in main's
+        `rave.toml`): it is then recorded as held and not merged. `resume`
+        is for an event that may have lifted a hold and changed nothing
+        else (a label, a check that finished): nothing is done if this
+        commit is merged, or was refused. A commit that is held is gated,
+        and so is one never judged: the event that should have had it gated
+        may have been lost. `past_holds` is a maintainer going on past the
+        holds."""
         head = self.hub.rev(head)
+        last = None if dry_run else self.last_word(pr, head)
+        was_held = last if last and last["event"] == "held" else None
+        if resume and last and (last["event"] == "merged" or
+                                last["event"] == "gate" and (last.get("decision") or {}).get("decision") != "accept"):
+            return {"pr": pr, "head": head, "decision": "idle"}
         if since and not dry_run:
             e = self.answered(pr, head, self.hub.rev(self.main), since)
             if e:
@@ -333,6 +366,24 @@ class Bot:
                     result["build"] = {**build, "log_file": str(kept)}     # here, so not in the ledger
                 if reply["decision"] != "accept" or dry_run:
                     return result
+                rule = self.hub.config(main).get("merge") or {}
+                if rule and not past_holds:
+                    if self.merge_facts is None:
+                        raise ShellError("this project holds merges ([merge] in rave.toml on main), and this bot "
+                                         "was not told how to read what it asks about (--merge-facts)")
+                    try:
+                        facts = self.merge_facts(pr, head)
+                    except ShellError as e:
+                        # Accepted, and not known to be free to merge: that is held, so
+                        # that the next event that may lift a hold looks again.
+                        self.record("held", pr=pr, head=head, base=main,
+                                    reasons=[{"code": "unread", "detail": str(e)[-500:]}])
+                        raise
+                    hold = core({"op": "hold", "merge": rule, **facts})
+                    if not hold["merge"]:
+                        self.record("held", pr=pr, head=head, base=main, reasons=hold["reasons"])
+                        return {**result, "decision": "held", "reasons": hold["reasons"],
+                                "repeat": bool(was_held) and was_held.get("reasons") == hold["reasons"]}
                 commit = self.hub.commit_tree(tree, [main, head], f"Merge P{pr}")
                 self.before_merge(pr)
                 if not self.hub.cas(self.main, commit, main):
@@ -340,7 +391,8 @@ class Bot:
                     self.record("raced", pr=pr, base=main)
                     continue
                 self._keep(cand, commit)
-                self.record("merged", pr=pr, commit=commit, base=main, head=head)
+                self.record("merged", pr=pr, commit=commit, base=main, head=head,
+                            **({"past_holds": True} if rule and past_holds else {}))
                 return {**result, "commit": commit}
             finally:
                 if cand:

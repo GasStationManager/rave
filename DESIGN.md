@@ -373,7 +373,8 @@ is still a true implication. So plans merge automatically. Two things limit
 the damage of a bad one: plans are never exclusive, and a refutation of a
 sub-interface kills every plan requiring it. A project may also require a
 cheap screen before a plan merges (property tests of the new interfaces);
-that is a setting.
+that is a setting: a check of the project's own that a merge waits for
+(§6.9).
 
 ### 5.2 Refutations
 
@@ -1069,6 +1070,78 @@ use, recorded by digest like the kept builds of §6.3 but stored for good
 (§12, item 14). Until then such a file is found by the next build that has
 nothing kept, and removed.
 
+### 6.9 Holding a merge
+
+The gate decides that a contribution is a true judgment, and what it
+accepts is merged at once. That is the base layer and needs nobody. Some
+projects want more before main moves. A root may be "a validator, with a
+proof that it is sound": a validator that refuses everything is a one-line
+solution, the gate accepts it, and the project then lists no open work.
+Whether a validator accepts the programs it is for is a compiled run, in a
+job of the project's own. So a project may say, in `rave.toml` on main:
+
+    [merge]
+    require_checks = ["accept-screen"]   # jobs of the project's workflows, by name
+    hold_labels = ["review:hold"]
+
+After the gate has accepted, and just before main moves, the bot reads
+from the hosting service the check runs for the commit it gated and the
+pull request's labels, and the core decides (`Rave.mergeNow`): the
+contribution is merged if the newest run of every required check is over
+and succeeded, and no hold label is set. Otherwise it is **held**: the
+ledger records it (`held`, with the reasons), the pull request is told
+once, and nothing moves.
+
+- **A hold is no refusal and no answer.** The gate's entry stands as an
+  acceptance; a later event for the same commit is not "answered already"
+  by it (§6.7), because what the commit waits for is outside the ledger.
+- **What is read is for the commit that was gated.** A push between a
+  check's success and the merge is a different commit: it is gated, and
+  its own checks are asked about. A project's workflow cannot give this by
+  waiting in a job before the gate, since the gate reads the pull request
+  again and gates its head as it is then.
+- **Only check runs made by the hosting service's own job runner count**
+  (GitHub Actions), by job name; the newest run of a name decides, so a
+  job run again is judged by its last run. Runs of other checks are not
+  read.
+- **Who can lift a hold.** A check that passes, a label taken off, or a
+  maintainer: a gate run by hand with `past-holds` merges what the gate
+  accepts whatever holds it, and the ledger's `merged` entry says so.
+  Running a workflow by hand takes write access to the repository, which
+  is the authority wanted. A label that releases was considered and left
+  out: a label does not say which commit it was set for, and a push right
+  after it would be merged on its word.
+- **When it is looked at again.** A hold lifts by something that is not a
+  push, so the job runs again on a label set or taken off, when a workflow
+  the project names has finished (`workflow_run`: the job finds the open
+  pull requests whose head is the commit the check ran for), and by hand.
+  Such a run does nothing for a commit that is merged or was refused, so
+  a label on a refused pull request starts no second refusal. It does gate
+  a commit that was never judged: the event that should have had it gated
+  may have been lost.
+- **Without a way to read, nothing is merged.** A bot that is not told how
+  to read checks and labels (a local one) refuses to merge for a project
+  with a `[merge]` section; if the service does not answer, the
+  contribution is recorded as held and the job fails.
+
+A check of this kind is run by the project's workflows on contributed
+code, outside the gate's sandbox, and is the project's to make safe: on
+GitHub a `pull_request` workflow has a read-only token and no secrets, and
+runs the workflow file of the merge with main, which a contribution cannot
+have changed and still be accepted. What a check proves about the
+contribution is the project's affair; the gate's promise (§2) is neither
+weakened nor extended by it.
+
+Known window: a check that finishes in the second between the bot's
+reading and its writing the hold to the ledger starts a run that may read
+the ledger before the hold is there, and then does nothing. The pull
+request stays held until the next event; a gate by hand ends it.
+
+Run: the bot and the action's script on a stand-in for the service
+(`tests/test_hold.py`, `tests/test_answered.py`), and the reader against
+GitHub's answers for a real pull request. Not run: a hold from start to
+finish in a hosted job.
+
 ## 7. What the checker does not settle
 
 - **Usefulness of a decomposition.** §5.1.
@@ -1516,6 +1589,7 @@ changes the order in which things are tried.
 | what needs a second look | dropped claims against a threshold | `attention_after`; the maintainer's loop (§8.5) |
 | how work is split | the plans contributors send | plans from the maintainer's loop |
 | how long a claim stands, what it costs | 72 hours, 1 | `claim_ttl_hours`, `claim_penalty` |
+| when an accepted contribution is merged | at once | `[merge]`: checks to wait for, labels that hold (§6.9) |
 
 The first channel is the tables in `rave.toml`, on main, changed by
 whoever may push to main. A maintainer can write them by hand, or run an
@@ -1563,6 +1637,7 @@ altered record shows. By kind:
 | `broken` | a merged pull request first seen not to build: its modules, the commit, the broken pull requests it imports, the end of the build log (§6.8) |
 | `recovered` | a commit of the bot's on main that no entry names (§6.7) |
 | `link` | the chosen term per interface, the selection policy, the contributions covered, the judge's outcome (a judge that gave no verdict is an entry too) |
+| `held` | a commit the gate accepted and the project's `[merge]` section holds: the checks and labels that hold it (§6.9). A `merged` entry made past a hold by a maintainer says `past_holds` |
 | `gate_error` | a pull request the gate could not observe (the probe failed or gave no full answer), and why |
 | `root_revised`, `gate_changed` | old and new, the approving maintainer |
 
@@ -1816,7 +1891,8 @@ Each has a proposed default for version 1.
 1. Link selection when several solved paths exist. Default: the witnesses
    (§3); a project may choose fastest on the interface's tests, subject to
    the acyclicity check.
-2. Whether plans need a screen before merging. Default: none; rely on
+2. Whether plans need a screen before merging. Default: none (a project
+   that wants one names its check under `[merge]`, §6.9); rely on
    refutations and the audit trail, and rank the work list first (§8.1).
 3. Refutations of a set (`I₁ → I₂ → False`). Default: single-interface
    refutations only.

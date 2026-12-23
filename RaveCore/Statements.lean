@@ -2,6 +2,7 @@ import RaveCore.Status
 import RaveCore.Rank
 import RaveCore.Link
 import RaveCore.Gate
+import RaveCore.Hold
 
 /-!
 # What is to be proved
@@ -319,5 +320,28 @@ specification module the link does reach. -/
 def challenge_spec_only_stmt : Prop :=
   ∀ (files reached : List String) (m : String),
     (m ∈ challengeModules files reached ↔ m ∈ specModules files ∧ m ∈ reached)
+
+/-- A contribution that is not released by a maintainer is merged exactly
+when every required check's newest run for the commit is over and succeeded,
+and the pull request carries no label that holds it. -/
+def merge_now_stmt : Prop :=
+  ∀ (rule : MergeRule) (runs : List CheckRun) (labels : List String),
+    (mergeNow rule runs labels false = true ↔
+      (∀ c, c ∈ rule.requireChecks →
+        ∃ r, newestRun runs c = some r ∧ r.status = "completed" ∧ r.conclusion = "success")
+      ∧ (∀ l, l ∈ rule.holdLabels → l ∉ labels))
+
+/-- A project that asks for nothing holds nothing: the rule that `rave.toml`
+without a `[merge]` section gives merges whatever the gate accepts. -/
+def no_rule_no_hold_stmt : Prop :=
+  ∀ (runs : List CheckRun) (labels : List String) (past : Bool),
+    mergeNow {} runs labels past = true
+
+/-- A run of another check, whatever it says, changes nothing: the decision
+reads the runs of the checks the rule names and no others. -/
+def other_checks_ignored_stmt : Prop :=
+  ∀ (rule : MergeRule) (runs : List CheckRun) (labels : List String) (extra : CheckRun),
+    extra.name ∉ rule.requireChecks →
+    holdReasons rule (runs ++ [extra]) labels = holdReasons rule runs labels
 
 end Rave.Statements

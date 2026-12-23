@@ -14,6 +14,15 @@ def report(path: str) -> str:
     if r["decision"] == "accept":
         merged = f", merged as `{r['commit'][:12]}`" if r.get("commit") else ""
         line = f"**rave**: accepted{merged}."
+    elif r["decision"] == "held":
+        why = {"check_missing": "the check `{check}` has not run for this commit",
+               "check_running": "the check `{check}` is still running",
+               "check_failed": "the check `{check}` did not succeed ({conclusion})",
+               "label": "the label `{label}` holds it"}
+        reasons = "; ".join(why.get(x.get("code"), "{code}").format(**x) for x in r.get("reasons", []))
+        line = (f"**rave**: accepted by the gate, and held: {reasons}. This project merges only when its checks "
+                "have succeeded for the commit and no label holds the pull request; nothing is asked of the "
+                "contribution itself. It is merged when that is so.")
     else:
         line = f"**rave**: refused, `{r.get('code')}`: {r.get('detail', '')}".rstrip(": ") + "."
     errors = (r.get("build") or {}).get("errors") or []
