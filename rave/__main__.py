@@ -153,7 +153,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--agent", required=True, metavar="CMD",
                    help="the agent, as a shell command run in the clone; {task} is the file with its task "
                         "(also $RAVE_TASK). Give it no more access than the clone: the task quotes files "
-                        "other contributors wrote")
+                        "other contributors wrote. It does not see this command's environment, only PATH, HOME, "
+                        "the locale, TERM, TMPDIR, where Lean is, RAVE_* and what --agent-env names")
+    p.add_argument("--agent-env", action="append", default=[], metavar="NAME",
+                   help="give the agent this variable of the environment too, by its name; may be given more than "
+                        "once. The key to the agent's model is passed this way, and a proxy's address. GH_TOKEN and "
+                        "GITHUB_TOKEN are not passed unless named, and need not be: claiming and sending are done "
+                        "outside the agent")
     p.add_argument("--task", action="append", choices=worker.TASKS, metavar="TASK",
                    help="fill (default), plan or refute; given more than once, the next is tried under "
                         "the same claim when the one before came to nothing")
@@ -212,7 +218,7 @@ def contributor(a: argparse.Namespace) -> int:
         text = contribute.show_claim(out)
     elif a.cmd == "worker":
         out = worker.run(clone, a.agent, a.task or ["fill"], a.only, a.attention, a.max, a.rounds, a.timeout,
-                         a.wait, log=lambda line: print(line, file=sys.stderr, flush=True))
+                         a.wait, log=lambda line: print(line, file=sys.stderr, flush=True), pass_env=a.agent_env)
         ok, text = bool(out) and all(d["outcome"] == "sent" and d["ready"] for d in out), worker.show(out)
     elif a.cmd == "check":
         out = clone.check(a.pr)
