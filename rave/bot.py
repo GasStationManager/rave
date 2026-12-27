@@ -31,7 +31,7 @@ class Bot:
         self.hub = hub if isinstance(hub, Hub) else Hub(hub)
         self.state = Path(state)
         self.deps = Path(deps).resolve() if deps else None
-        if self.deps and shutil.which("bwrap") is None:
+        if self.deps and shell.no_sandbox():
             raise ShellError("a project with dependencies needs bwrap: without it a build of "
                              "contributed code could write into them")
         self.main = main
@@ -349,7 +349,7 @@ class Bot:
                         except ShellError as e:
                             self.record("gate_error", pr=pr, head=head, base=main, detail=str(e)[-2000:])
                             raise
-                    build = {"ok": ok, "seconds": round(time.monotonic() - t0, 2),
+                    build = {"ok": ok, "confined": shell.confining(), "seconds": round(time.monotonic() - t0, 2),
                              "log_tail": "" if ok else log[-2000:]}
                     if not ok:
                         # The end of the log alone is often the middle of a goal.

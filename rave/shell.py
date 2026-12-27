@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -200,7 +201,7 @@ def build_status(dir: Path, modules: list[str], timeout: float = 900, confine: b
     cmd = ["lake", "build", *[f"+{m}" for m in modules]]
     if not confine:
         return run_bounded(cmd, dir, timeout)
-    if deps is OWN or shutil.which("bwrap") is None:
+    if deps is OWN or not confining():
         return run_confined(cmd, dir, timeout, writable=[dir], readable=tree_reads(dir, deps))
     return run_bounded(confined_build(cmd, dir, deps), dir, timeout)
 
@@ -308,8 +309,8 @@ def strong_check(dir: Path, config: str, paranoid: bool, timeout: float = 3600,
     here at all (it needs the `bwrap` sandbox); `error`, when it was started
     and did not come to a verdict (it was stopped at the time limit, or
     ended in a way that is neither of its two answers)."""
-    if shutil.which("bwrap") is None:
-        return "unavailable", "bwrap is not installed"
+    if why := no_sandbox():
+        return "unavailable", why
     cmd = ["lake", "comparator", "--config", config] + (["--paranoid"] if paranoid else [])
     if export is not None:
         cmd += ["--solution-from-export", str(export)]
@@ -381,6 +382,45 @@ def _confined(env: dict, more: list[str] = ()) -> list[str]:
     return args
 
 
+@functools.lru_cache
+def _bwrap_fails(bwrap: str) -> str | None:
+    """What `bwrap` says where it is installed and does not work: a system
+    can deny it the namespaces it is made of."""
+    try:
+        r = subprocess.run([bwrap, *_confined({"PATH": FIXED_PATH}, ["--unshare-uts", "--hostname", "rave"])[1:],
+                            "true"], capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"`bwrap` is installed and does not work: {e}"
+    said = " ".join(r.stderr.decode(errors="replace").split())[-300:]
+    return None if r.returncode == 0 else f"`bwrap` is installed and does not work: {said or r.returncode}"
+
+
+def no_sandbox() -> str | None:
+    """Why commands cannot be confined on this machine; None if they can."""
+    bwrap = shutil.which("bwrap")
+    return "`bwrap` is not installed" if bwrap is None else _bwrap_fails(bwrap)
+
+
+#: Set to 1 (or by `--unconfined`), this says to go on without a sandbox.
+UNCONFINED = "RAVE_UNCONFINED"
+
+
+def confining() -> bool:
+    """Whether commands that contributed code can influence are confined
+    here. Where they cannot be, that is an error, unless the user has said
+    to go on: nothing runs unconfined without being asked to."""
+    why = no_sandbox()
+    if why is None:
+        return True
+    if os.environ.get(UNCONFINED) == "1":
+        return False
+    raise ShellError(
+        f"{why}, so a build cannot be confined, and nothing was built. Building runs code that other "
+        "contributors wrote, their merged files included, which nobody has reviewed. Install bubblewrap "
+        "(`apt install bubblewrap`; it needs Linux, so on macOS a Linux virtual machine), or say --unconfined "
+        f"(or set {UNCONFINED}=1) to let that code run with your account's access to this machine")
+
+
 def confined(cmd: list[str], cwd: Path, writable: list[Path], readable: list[Path] = (),
              env: dict | None = None) -> list[str]:
     """`cmd` as `bwrap` runs it confined; see `run_confined`."""
@@ -446,8 +486,9 @@ def run_confined(cmd: list[str], cwd: Path, timeout: float, writable: list[Path]
     there for it. It has no network, its own process table (so nothing it
     starts is left running when it ends), and of the environment only a few
     harmless variables and `env`. This is what `bwrap` gives; where it is
-    not installed, `cmd` runs unconfined."""
-    if shutil.which("bwrap") is None:
+    not to be had, `cmd` runs only if the user said to go on unconfined
+    (`confining`)."""
+    if not confining():
         return run_bounded(cmd, cwd, timeout, env=env, split=split)
     return run_bounded(confined(cmd, cwd, writable, readable, env), cwd, timeout, split=split)
 

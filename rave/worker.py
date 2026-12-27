@@ -17,7 +17,7 @@ from pathlib import Path
 
 from .blueprint import BOTTOM, path_of
 from .contribute import FILL, Clone, gh
-from .shell import ShellError
+from .shell import ShellError, confining
 
 PROMPTS = Path(__file__).parent / "prompts"
 TASKS = ("fill", "plan", "refute")
@@ -167,6 +167,7 @@ def run(clone: Clone, agent: str, tasks: list[str] = ("fill",), only: list[str] 
         raise ShellError(f"a task is one of {', '.join(TASKS)}")
     done: list[dict] = []
     tried: set[str] = set()
+    confining()          # an error here, and not once something is claimed
     while len(done) < most:
         s = clone.state()
         if attention and s.get("attention") is None:

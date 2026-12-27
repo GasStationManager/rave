@@ -2,14 +2,17 @@
 code is built can read them and cannot write to them, or anywhere else
 outside itself."""
 
+import os
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from support import make_project, offer
 from sources import FILL, PLAN, WITHDRAW, fill_in, pos
+from rave import shell
 
 BWRAP = shutil.which("bwrap") is not None
 
@@ -76,11 +79,12 @@ class Deps(unittest.TestCase):
 
 
 class NoSandbox(unittest.TestCase):
-    @unittest.skipIf(BWRAP, "bwrap is installed")
     def test_dependencies_need_a_sandbox(self):
-        from rave.shell import ShellError
-        with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaises(ShellError):
+        # Also for who said to go on without one: a build could write into them.
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(shell, "no_sandbox", lambda: "`bwrap` is not installed"), \
+                mock.patch.dict(os.environ, {shell.UNCONFINED: "1"}):
+            with self.assertRaisesRegex(shell.ShellError, "needs bwrap"):
                 make_project(Path(tmp), deps=Path(tmp))
 
 

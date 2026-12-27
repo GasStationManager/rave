@@ -12,7 +12,7 @@ from pathlib import Path
 from . import blueprint, contribute, worker
 from .bot import Bot
 from .remote import LedgerBranch, RemoteHub
-from .shell import ShellError, core
+from .shell import UNCONFINED, ShellError, core
 from . import __version__
 
 
@@ -60,6 +60,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--version", action="version", version=f"rave {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    def unconfined(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--unconfined", action="store_true",
+                       help="where the sandbox (bwrap) is not to be had, build all the same: contributed code "
+                            f"then runs with your account's access to this machine (also {UNCONFINED}=1)")
+
     def bot_cmd(name: str, help: str) -> argparse.ArgumentParser:
         p = sub.add_parser(name, help=help)
         p.add_argument("--hub", required=True, help="the shared repository")
@@ -67,6 +72,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--deps", help="the project's dependencies, prepared: a directory "
                                       "used as .lake/packages (needs bwrap)")
         p.add_argument("--json", action="store_true")
+        unconfined(p)
         p.add_argument("--remote", help="--hub is a clone, and this remote of it is the shared "
                                         "repository: main is moved there, and the ledger is kept "
                                         "there on a branch (for a CI job)")
@@ -132,6 +138,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--deps", help="the project's dependencies, prepared (default: the clone's "
                                       ".lake/packages, if it has one)")
         p.add_argument("--json", action="store_true")
+        unconfined(p)
         return p
 
     p = clone_cmd("work", "for a contributor: what is open in the project")
@@ -168,6 +175,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="when nothing is to be taken, look again after this long instead of stopping")
 
     a = ap.parse_args(argv)
+    if getattr(a, "unconfined", False):
+        os.environ[UNCONFINED] = "1"        # for this process and what it starts: a worker's agent runs `check`
     try:
         if a.cmd in ("work", "claim", "check", "send", "worker"):
             return contributor(a)
