@@ -634,8 +634,9 @@ one.
 
 Elaborating a Lean file runs arbitrary code. So:
 
-- PR builds run with no secrets and no network, under time and memory limits,
-  in a sandbox (Landlock or an equivalent).
+- PR builds run with no network, none of the job's environment, and limits
+  on time, memory, the size of a file and the number of processes, in a
+  sandbox (`bwrap`).
 - The workflow and gate code that run are those of main, never the PR's.
 - Only the bot merges, after the gate passes on the PR rebased on main.
 - `Spec/`, `rave.toml`, the build files and the workflows are protected by
@@ -667,6 +668,32 @@ or a variable (§6.8). What a build can still tell of its machine is the
 contents of the system's directories, the kernel's own files, and how
 large and how fast it is. Lean is put at the fixed path when `elan`
 installed it; otherwise its directories are shown where they are.
+
+A confined command has no terminal and no shared memory of anyone else's,
+and it is stopped when it goes past what one build may take. All its
+processes together may hold three quarters of the machine's memory: the bot
+adds up twice a second what they have written to, and ends the command as it
+does at the time limit. Each process may write files of up to 4 GB, and
+there may be 4096 processes and threads at once, or more on a machine with
+many processors; `prlimit` sets these two inside the sandbox.
+`RAVE_MAX_MEMORY_GB`, `RAVE_MAX_FILE_GB` and `RAVE_MAX_PROCESSES` change them
+(a whole number, or `none`).
+
+Memory is watched because the system's own limits for a process are on what
+it asks for and not on what it uses. Lean asks for 1 GB for the stack of each
+thread. Measured on four cores: a file that imports `Lean` and `Lake` has
+7 threads and asks for 8.4 GB, of which it uses 0.1; held to 8 GB, it does
+not start. A limit that Lean survives would limit nothing. What a process
+only maps to read, such as Mathlib's compiled modules, is not counted.
+
+These limits stop a build that takes all it can before it takes the machine.
+They do not make the build safe or fair: memory can be taken faster than it
+is looked at, files kept in the sandbox's `/tmp` are memory and are not
+counted, many files may fill the disk, and what a build prints is kept
+whole. The number of processes is not enforced for root. What bounds the
+rest is the time limit and the machine, which on a hosted runner is thrown
+away. `lake comparator`, which runs the strong tier in a sandbox of its own,
+is under the time limit only.
 
 The sandbox costs a fixed amount per build and nothing per file: the
 compiler runs as it does outside, on the same files, bound and not
@@ -929,7 +956,12 @@ The job holds a token that can push to the repository. It is given main's
 workflow and main's files, never the pull request's; the pull request is
 fetched as data and built in the sandbox of §6.3, which holds none of the
 job's files or environment. That sandbox is the only thing between
-contributed code and the token.
+contributed code and the token: whoever gets out of it can write to the
+repository. The repository should therefore hold no other secret, and not
+be trusted by anything that matters more. A pull request is gated as soon
+as it is ready, whoever it is from: no first-time contributor waits for an
+approval, and no account is held to a number of pull requests or of runs
+(§12, item 4).
 
 Measured, on a stand-in remote (`tests/test_remote.py`, and `action.yml`
 itself run by `.github/workflows/ci.yml` on a hosted runner): two jobs that
@@ -985,7 +1017,7 @@ Not run: a branch rule that lets only the job
 push to main, and a project with dependencies (§6.3), which must be
 prepared in the job before the action runs. Known gap: the gate and the
 push run in one job, where two jobs would keep the token off the machine
-that built contributed code.
+that built contributed code (`docs/two-job-gate.md` works that out).
 
 ### 6.8 A merged contribution that stops building
 
@@ -1896,8 +1928,11 @@ Each has a proposed default for version 1.
    refutations and the audit trail, and rank the work list first (§8.1).
 3. Refutations of a set (`I₁ → I₂ → False`). Default: single-interface
    refutations only.
-4. Abuse limits. Default: a first-time account's PR needs a maintainer's
-   approval before CI runs, and open PRs per account are capped.
+4. Abuse limits. Version 1 has none but the limits of one build (§6.3) and
+   the time a job may take: any account's pull request is built when it is
+   opened and at each push. To be decided: that a first-time account's PR
+   needs a maintainer's approval before CI runs, and a cap on open PRs per
+   account.
 5. Where the bot's storage for the ledger is (§9). As a CI job the bot
    keeps it on a branch of the project's repository (§6.7), which needs no
    setup and is no better protected than the repository. A separate

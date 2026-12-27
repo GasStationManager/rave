@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import resource
 import shutil
 import signal
 import stat
@@ -149,21 +150,56 @@ def modules_in(files: list[str]) -> list[str]:
 
 #: The exit status `run_bounded` gives a command it had to stop.
 TIMED_OUT = 124
+#: What `run_bounded` gives for a command that took more memory than it may.
+TOO_LARGE = 125
+
+
+def held(pid: int) -> int:
+    """The memory that the process `pid` and all it started hold, in bytes:
+    what they wrote to, and not the files they only map to read."""
+    kib, under = {}, {}
+    for status in Path("/proc").glob("[0-9]*/status"):
+        try:
+            of = dict(re.findall(r"^(PPid|RssAnon|RssShmem|VmSwap):\s*(\d+)", status.read_text(), re.M))
+        except OSError:
+            continue                         # it has ended
+        one = int(status.parent.name)
+        under.setdefault(int(of.pop("PPid", 0)), []).append(one)
+        kib[one] = sum(map(int, of.values()))
+    total, todo = 0, [pid]
+    while todo:
+        one = todo.pop()
+        total += kib.get(one, 0)
+        todo += under.get(one, [])
+    return total * 1024
 
 
 def run_bounded(cmd: list[str], cwd: Path, timeout: float, env: dict | None = None,
-                split: bool = False):
+                split: bool = False, memory: int | None = None):
     """Run in its own process group and leave nothing of it running. Gives
     the exit status and the output; with `split`, what was written to the
-    standard output and to the standard error apart."""
+    standard output and to the standard error apart. With `memory`, it is
+    looked at twice a second, and stopped once it and what it started hold
+    more bytes than that together."""
     p = subprocess.Popen(cmd, cwd=cwd, env={**tool_env(), **(env or {})}, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE if split else subprocess.STDOUT,
                          start_new_session=True)
+    end = time.monotonic() + timeout
     try:
-        out, err = p.communicate(timeout=timeout)
-        rc = p.returncode
-    except subprocess.TimeoutExpired:
-        out, err, rc = b"timed out", b"timed out", TIMED_OUT
+        while True:
+            left = max(0, end - time.monotonic())
+            try:
+                out, err = p.communicate(timeout=min(left, 0.5) if memory else left)
+                rc = p.returncode
+                break
+            except subprocess.TimeoutExpired:
+                if memory and held(p.pid) > memory:
+                    out = err = f"stopped: it held more than {memory / GB:g} GB of memory (RAVE_MAX_MEMORY_GB)".encode()
+                    rc = TOO_LARGE
+                    break
+                if time.monotonic() >= end:
+                    out, err, rc = b"timed out", b"timed out", TIMED_OUT
+                    break
     finally:
         try:
             os.killpg(p.pid, signal.SIGKILL)
@@ -194,7 +230,8 @@ def build(dir: Path, modules: list[str], timeout: float = 900, confine: bool = F
 
 def build_status(dir: Path, modules: list[str], timeout: float = 900, confine: bool = False,
                  deps=OWN) -> tuple[int, str]:
-    """`build`, giving the exit status: `TIMED_OUT` if it had to be stopped."""
+    """`build`, giving the exit status: `TIMED_OUT` or `TOO_LARGE` if it had
+    to be stopped."""
     if not modules:
         return 0, ""
     cmd = ["lake", "build", *[f"+{m}" for m in modules]]
@@ -202,7 +239,7 @@ def build_status(dir: Path, modules: list[str], timeout: float = 900, confine: b
         return run_bounded(cmd, dir, timeout)
     if deps is OWN or shutil.which("bwrap") is None:
         return run_confined(cmd, dir, timeout, writable=[dir], readable=tree_reads(dir, deps))
-    return run_bounded(confined_build(cmd, dir, deps), dir, timeout)
+    return run_bounded(confined_build(cmd, dir, deps), dir, timeout, memory=max_memory())
 
 
 ERROR_AT = re.compile(r"^(?:error: \S+?\.lean:\d+:\d+: |\S+?\.lean:\d+:\d+: error: )")
@@ -366,10 +403,73 @@ def toolchain_dirs() -> list[Path]:
     return kept
 
 
+#: Where a build of contributed code looks for programs, after Lean's.
+FIXED_PATH = "/usr/local/bin:/usr/bin:/bin"
+
+GB = 1 << 30
+
+
+def _limit(var: str, default: int) -> int | None:
+    """The limit the variable `var` sets; None if it says `none`."""
+    value = os.environ.get(var, "").strip() or str(default)
+    if value == "none":
+        return None
+    if not value.isdecimal() or int(value) == 0:
+        raise ShellError(f"{var} is a whole number above 0, or `none`: {value}")
+    return int(value)
+
+
+def max_memory() -> int | None:
+    """How much memory all the processes of a confined command may hold
+    together: three quarters of the machine's, unless `RAVE_MAX_MEMORY_GB`
+    says otherwise. `run_bounded` watches it."""
+    machine = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    most = _limit("RAVE_MAX_MEMORY_GB", max(1, machine * 3 // 4 // GB))
+    return most and most * GB
+
+
+def limits() -> dict[str, int]:
+    """What the system holds each confined process to, by the names `prlimit`
+    has: the size of a file it writes, and how many processes and threads
+    there are at once. They are there to stop code that takes all it can,
+    and are far above what Lean needs. The number of processes grows with
+    the machine: Lake starts a compiler for each processor, and each of
+    those a thread for each.
+
+    There is none for memory. The system can limit what a process asks for
+    and not what it uses, and Lean asks for 1 GB for the stack of each
+    thread: a file that only imports `Lean` asks for 8 GB and uses 0.1."""
+    n = os.cpu_count() or 1
+    kept = {}
+    for name, kind, var, default, unit in (
+            ("fsize", resource.RLIMIT_FSIZE, "RAVE_MAX_FILE_GB", 4, GB),
+            ("nproc", resource.RLIMIT_NPROC, "RAVE_MAX_PROCESSES", max(4096, 2 * n * (n + 8)), 1)):
+        if most := _limit(var, default):
+            # A limit the system has set already can be lowered here and not raised.
+            there = resource.getrlimit(kind)[1]
+            kept[name] = most * unit if there == resource.RLIM_INFINITY else min(most * unit, there)
+    return kept
+
+
+def limited(cmd: list[str]) -> list[str]:
+    """`cmd` under `limits`, for use inside the sandbox: there, and not
+    outside it, the processes counted are the sandbox's own and not all of
+    the user's."""
+    most = limits()
+    if not most:
+        return cmd
+    prlimit = shutil.which("prlimit", path=FIXED_PATH)
+    if prlimit is None:
+        raise ShellError("confined commands are limited with `prlimit` (the util-linux package), which is not installed")
+    return [prlimit, *[f"--{name}={value}" for name, value in most.items()], "--", *cmd]
+
+
 def _confined(env: dict, more: list[str] = ()) -> list[str]:
     """The start of every confined command: no network, its own process
-    table, only `env` of the environment, the system's directories."""
-    args = ["bwrap", "--unshare-net", "--unshare-pid", "--die-with-parent", *more, "--clearenv"]
+    table, no terminal and no shared memory of anyone else's, only `env` of
+    the environment, the system's directories."""
+    args = ["bwrap", "--unshare-net", "--unshare-pid", "--unshare-ipc", "--new-session", "--die-with-parent",
+            *more, "--clearenv"]
     for k, v in env.items():
         args += ["--setenv", k, v]
     args += ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
@@ -391,14 +491,12 @@ def confined(cmd: list[str], cwd: Path, writable: list[Path], readable: list[Pat
             args += ["--ro-bind", str(r), str(r)]
     for w in writable:
         args += ["--bind", str(w), str(w)]
-    return args + ["--chdir", str(cwd)] + cmd
+    return args + ["--chdir", str(cwd)] + limited(cmd)
 
 
 #: Where a build of contributed code finds its tree, the dependencies, the
 #: Lean installation and its home directory: the same on every machine.
 TREE_AT, DEPS_AT, ELAN_AT, HOME_AT = "/rave/tree", "/rave/deps", "/rave/elan", "/rave/home"
-#: Where such a build looks for programs, after Lean's.
-FIXED_PATH = "/usr/local/bin:/usr/bin:/bin"
 
 
 def confined_build(cmd: list[str], dir: Path, deps: Path | None) -> list[str]:
@@ -435,7 +533,7 @@ def confined_build(cmd: list[str], dir: Path, deps: Path | None) -> list[str]:
     args += binds + ["--tmpfs", HOME_AT, "--bind", str(dir), TREE_AT]
     if deps:
         args += ["--ro-bind", str(deps), DEPS_AT]
-    return args + ["--chdir", TREE_AT] + cmd
+    return args + ["--chdir", TREE_AT] + limited(cmd)
 
 
 def run_confined(cmd: list[str], cwd: Path, timeout: float, writable: list[Path] = (),
@@ -443,13 +541,15 @@ def run_confined(cmd: list[str], cwd: Path, timeout: float, writable: list[Path]
     """Run `cmd` where it can do little. It sees the system's directories,
     the Lean installation, the gate's executables, `cwd` and `readable`,
     all read-only, and `writable`; nothing else of the machine's files is
-    there for it. It has no network, its own process table (so nothing it
+    there for it. It has no network, what `limits` and `max_memory` say
+    of the machine, its own process table (so nothing it
     starts is left running when it ends), and of the environment only a few
     harmless variables and `env`. This is what `bwrap` gives; where it is
     not installed, `cmd` runs unconfined."""
     if shutil.which("bwrap") is None:
         return run_bounded(cmd, cwd, timeout, env=env, split=split)
-    return run_bounded(confined(cmd, cwd, writable, readable, env), cwd, timeout, split=split)
+    return run_bounded(confined(cmd, cwd, writable, readable, env), cwd, timeout, split=split,
+                       memory=max_memory())
 
 
 def uses(export: Path, term: str, timeout: float = 900) -> list[int]:

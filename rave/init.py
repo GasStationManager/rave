@@ -205,5 +205,9 @@ Next:
      can be done with the REST API: repos/OWNER/REPO/actions/policies.)
   5. Protect `main` so that only the workflow's pushes move it (a ruleset that
      blocks direct pushes, with the Actions app allowed to bypass).
+  7. Keep no other secret in that repository. The gate builds the code of anyone
+     who opens a pull request, with no approval and no limit on how many an account
+     opens, in the same job that holds a token that can write to the repository.
+     A sandbox (bwrap) is the only thing between the two.
 The first pull request, or "Run workflow" on the rave workflow, writes the state.
 '''

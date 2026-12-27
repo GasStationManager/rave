@@ -3,7 +3,7 @@
 # what it took. The gate confines every build of contributed code with it.
 try() {
   bwrap --ro-bind / / --dev /dev --proc /proc --unshare-net --unshare-pid \
-        --die-with-parent --chdir / true 2>/tmp/bwrap.err
+        --unshare-ipc --new-session --die-with-parent --chdir / true 2>/tmp/bwrap.err
 }
 say() { echo "::notice title=sandbox::$1"; }
 
