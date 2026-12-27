@@ -925,6 +925,14 @@ Kept builds of main are a cache the service stores between jobs. A job that
 finds none builds main from nothing, and every kept build is checked against
 its digests before use (§6.3), so the cache is for speed only.
 
+What the job downloads runs beside the token described next. The actions
+it uses are named by commit. elan is a released binary of a fixed version,
+run only if its SHA-256 is the one kept in `.github/elan.sh`, and its
+downloads are tried again when they fail. Not fixed by a digest: the Lean
+toolchain, which elan fetches by version, and the runner's own image. The
+tag `v0` of rave itself moves; a project that does not want that names a
+commit.
+
 The job holds a token that can push to the repository. It is given main's
 workflow and main's files, never the pull request's; the pull request is
 fetched as data and built in the sandbox of §6.3, which holds none of the

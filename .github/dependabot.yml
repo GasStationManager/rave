@@ -1,0 +1,11 @@
+# The actions the workflows use are named by commit. This proposes the newer
+# ones, here and in the workflow a project starts from. The elan release in
+# .github/elan.sh is not covered: it is changed by hand, with its digests.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directories: ["/", "/examples/github"]
+    schedule:
+      interval: monthly
+    ignore:
+      - dependency-name: GasStationManager/rave

@@ -69,18 +69,19 @@ runs:
       run: |
         cd "$GITHUB_ACTION_PATH"
         echo "toolchain=$(tr -c 'A-Za-z0-9.\n' '-' < lean-toolchain)" >> "$GITHUB_OUTPUT"
+        echo "elan=$(sha256sum .github/elan.sh | cut -c1-16)" >> "$GITHUB_OUTPUT"
         echo "rave=$(find . -type f \( -name '*.lean' -o -name 'lakefile.toml' -o -name 'lake-manifest.json' -o -name lean-toolchain \) \
                -not -path './.lake/*' -not -path './tests/*' -not -path './examples/*' -not -path './experiments/*' \
                | sort | xargs sha256sum | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
     - name: Kept toolchain
-      uses: actions/cache@v4
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ~/.elan
-        key: rave-elan-${{ runner.os }}-${{ steps.key.outputs.toolchain }}
+        key: rave-elan-${{ runner.os }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.elan }}
 
     - name: Kept build of rave
-      uses: actions/cache@v4
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ${{ github.action_path }}/.lake/build
         key: rave-build-${{ runner.os }}-${{ steps.key.outputs.toolchain }}-${{ steps.key.outputs.rave }}
@@ -88,9 +89,7 @@ runs:
     - name: Lean and rave
       shell: bash
       run: |
-        if [ ! -x "$HOME/.elan/bin/lake" ]; then
-          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
-        fi
+        sh "$GITHUB_ACTION_PATH/.github/elan.sh"
         echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
         export PATH="$HOME/.elan/bin:$PATH"
         cd "$GITHUB_ACTION_PATH" && lake build
@@ -98,7 +97,7 @@ runs:
     # What the bot keeps of builds of main, so that a job compiles only what
     # the pull request adds. Each entry is checked against digests before use.
     - name: Kept builds of main
-      uses: actions/cache@v4
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: |
           ${{ runner.temp }}/rave-state/cache

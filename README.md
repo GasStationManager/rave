@@ -142,7 +142,11 @@ repository's settings. Files already there are left alone.
 **Versions.** Releases are tags `vX.Y.Z`, and the tag `v0` moves to the
 newest `v0.*`. A project's workflow names `GasStationManager/rave@v0` and
 gets fixes as they are released; name an exact tag to change versions only by
-hand. `main` is where development happens and is not for a project to follow.
+hand, or, for a project that matters, the release's full commit SHA, which
+nobody can move. What the job downloads besides rave is fixed the same way:
+other actions are named by commit, in the project's workflow too, and elan is
+a released binary checked against a digest kept here (`.github/elan.sh`). The
+Lean toolchain elan then fetches is named by version, with no digest. `main` is where development happens and is not for a project to follow.
 A release is made by the `release` workflow, started by hand: it tags `main`
 with the version in `rave/__init__.py`, and only if the tests passed on that
 commit; a version that is released is never moved.
