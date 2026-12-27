@@ -184,7 +184,7 @@ maintainers steer if they want to (DESIGN §8.6).
 your keys: take the first entry of the list, claim it, let the agent
 write, run the gate here, send it or give the claim up.
 
-    python3 -m rave worker -C CLONE --agent 'my-agent {task}' --max 5
+    python3 -m rave worker -C CLONE --agent 'my-agent {task}' --agent-env MY_MODEL_KEY --max 5
 
 The agent is any shell command, run in the clone; `{task}` is a file that
 says what to do and how to check it. Several workers spread over the list
@@ -192,6 +192,22 @@ by themselves, since each claim sends the next worker elsewhere. For
 maintainers, `--attention --task plan --task refute` aims the same loop at
 the interfaces that workers gave up on, to split them or to show that they
 cannot be met (DESIGN §8.5).
+
+The agent reads text by strangers: the interface's file, and build logs. The
+task quotes them between lines with a word made at random for that task, so
+that nothing in them can end the quotation, and says that they are data. That
+is a request to the agent and no protection.
+
+Of the environment the agent gets `PATH`, `HOME`, the locale, `TERM`,
+`TMPDIR`, where Lean is, `RAVE_*`, and each variable named by
+`--agent-env NAME`: its model's key, a proxy's address, or what reading the
+project takes if it is private or read over ssh (`SSH_AUTH_SOCK`), since the
+agent runs `check`. `GH_TOKEN` and the like are not passed; claiming and
+sending are done outside the agent and use them there. But the agent runs as
+you. What is in your home directory, the `gh` command's sign-in and ssh keys
+included, is within its reach, and it can change the clone's git
+configuration, which `send` then uses. Run workers under an account and on a
+machine you can afford to lose.
 
 A project that requires other packages (Mathlib) needs them prepared once,
 for the manifest on main, in a tree where no contributed code is built: for

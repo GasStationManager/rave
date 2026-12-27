@@ -1488,7 +1488,7 @@ the donor's agent and keys; nothing of a donor's is handed to the
 maintainer, and the project trusts nothing a worker says: its gate decides
 as for any pull request.
 
-    python3 -m rave worker -C CLONE --agent 'my-agent {task}' --max 5
+    python3 -m rave worker -C CLONE --agent 'my-agent {task}' --agent-env MY_MODEL_KEY --max 5
 
 One turn of the loop: read the state; take the first entry of the ranked
 list that this clone holds no claim on (entries ranked through a plan of
@@ -1504,9 +1504,23 @@ file (`{task}` in the command, `$RAVE_TASK`) and the names in
 `$RAVE_INTERFACE`, `$RAVE_PR`, `$RAVE_FILE`, `$RAVE_CHECK`. The task
 (`rave/prompts/`) says what a solution is, quotes the interface's file,
 names the one file to write and the command that checks it. The quoted
-file was written by another contributor, so the task marks it as data;
-that is a request to the agent and no protection. The protection is the
-donor's: give the agent no more access than the clone and the check.
+file was written by another contributor, so the task marks it as data. It
+stands between two lines that hold a word made at random for the task,
+which its author cannot have known, so nothing in it can pass for the end
+of the quotation; a refusal's build log is quoted the same way. To heed
+the marking is still a request to the agent and no protection. The
+protection is the donor's: give the agent no more access than the clone
+and the check.
+
+Of the worker's environment the agent gets a short list (`PATH`, `HOME`,
+the locale, `TERM`, `TMPDIR`, `ELAN_HOME`, `PYTHONPATH`, `RAVE_*`) and the
+variables the donor names with `--agent-env`, such as its model's key. The
+worker claims, checks and sends in its own process with the whole
+environment, so a token for the hosting service is not given to the agent.
+This keeps a token out of the agent's environment and not out of its
+reach: the agent runs under the donor's account, which can read what the
+donor's files hold, and it can write to the clone's `.git`, whose
+configuration and hooks the worker's own `git` obeys.
 
 Parallel workers need nothing more. Each reads the same list; each claim
 raises its interface's number (§8.4), so the next worker's first entry is
