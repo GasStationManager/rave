@@ -117,6 +117,18 @@ is removed, the job says so on the pull request it came in. This has run on real
 repository and on pull requests from a fork of a public one; projects with
 dependencies have not (DESIGN §6.7).
 
+**What the gate risks.** The job builds the code of anyone who opens a pull
+request, beside a token that can write to the repository, and the sandbox is
+the only thing between the two. It has no network and none of the job's
+files, and limits on memory, on the size of a file and on the number of
+processes (`RAVE_MAX_MEMORY_GB`, `RAVE_MAX_FILE_GB`, `RAVE_MAX_PROCESSES`;
+DESIGN §6.3); a fault in the kernel or in `bwrap` would still open it. So
+keep no other secret in the project's repository. Nothing limits who may use
+the gate: a first pull request runs without an approval, each push can take
+a runner for up to the job's time limit (60 minutes), and no account has a
+cap. A design that keeps the token off the machine that builds is in
+`docs/two-job-gate.md`; it is not built.
+
 A project may hold what the gate accepts until a check of its own has
 succeeded for that commit, or while a label is set: `[merge]` in
 `rave.toml`, with `require_checks` (jobs of the project's workflows, by
