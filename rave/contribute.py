@@ -15,7 +15,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import blueprint
+from . import blueprint, shell
 from .bot import Bot
 from .shell import Hub, ShellError
 
@@ -79,7 +79,7 @@ class Clone:
         self.branch = branch
         self.private = (self.dir / self.hub.out("rev-parse", "--git-common-dir")).resolve() / "rave"
         self.private.mkdir(parents=True, exist_ok=True)
-        if deps is None and (self.dir / ".lake" / "packages").is_dir() and shutil.which("bwrap"):
+        if deps is None and (self.dir / ".lake" / "packages").is_dir() and not shell.no_sandbox():
             deps = self.dir / ".lake" / "packages"
         self.deps = deps
 
@@ -399,6 +399,9 @@ def show_check(r: dict) -> str:
     if r.get("ifaces"):
         lines.append("  new interfaces: " + ", ".join(r["ifaces"]))
     build = r.get("build") or {}
+    if "confined" in build:
+        lines.append("  built in the sandbox" if build["confined"] else
+                     "  BUILT UNCONFINED: what was built, merged files included, ran with your account's access")
     if build.get("log_tail"):
         if build.get("errors"):
             lines += ["", "The first errors of the build:", ""] + [e + "\n" for e in build["errors"]]

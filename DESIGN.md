@@ -641,8 +641,8 @@ Elaborating a Lean file runs arbitrary code. So:
 - `Spec/`, `rave.toml`, the build files and the workflows are protected by
   the scope rule (§6.1): a PR may only add files in three directories.
 
-The local bot confines a build of contributed code when `bwrap` is
-installed. The build is given a file system of its own that holds the
+The bot and a contributor's commands (§8.3) confine every build of
+contributed code with `bwrap`. The build is given a file system of its own that holds the
 system's directories, the Lean installation, the dependencies and its own
 tree, and nothing else of the machine: not the repository, the ledger, the
 bot's kept builds, the gate's source or anyone's home directory. Only the
@@ -654,9 +654,15 @@ locale), so a token given to the bot's process is not given to the build.
 The probe, the exporter and the generator (§6.6) run the same way, each
 with what it has to read and its output directory. After a build the tree
 is not asked where its dependencies are: the link to them is the build's
-to change, and what runs next is given the place the bot knows. Without
-`bwrap` nothing is confined, and a project with dependencies is refused
-(below).
+to change, and what runs next is given the place the bot knows.
+
+Where `bwrap` is missing or does not work, nothing is built: the command
+ends with an error that says why, which is no verdict on a contribution.
+This holds for the gate as for a contributor, whose `check` builds what
+others had merged. `--unconfined`, or `RAVE_UNCONFINED=1` in the
+environment, goes on without a sandbox; a project with dependencies is
+refused even then (below). The gate's result and its ledger entry say
+whether the build was `confined`.
 
 A build is also shown the same machine wherever it runs. Its tree is at
 `/rave/tree`, the dependencies at `/rave/deps`, Lean at `/rave/elan`, its

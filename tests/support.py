@@ -4,6 +4,7 @@ offer commits."""
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from rave import shell  # noqa: E402
 from rave.bot import Bot  # noqa: E402
 from rave.shell import Hub  # noqa: E402
+
+# What the tests build is written here. Where there is no sandbox they build it
+# all the same, as a person may who says so.
+if shell.no_sandbox():
+    os.environ.setdefault(shell.UNCONFINED, "1")
 
 TOY = Path(__file__).parent / "toy"
 

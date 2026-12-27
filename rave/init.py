@@ -126,6 +126,15 @@ clone of this project and build it once with `lake build`. Then, from the rave c
     python3 -m rave check -C <your clone>               # the gate, on your machine, on your files
     python3 -m rave send  -C <your clone>               # check, push, mark ready: the project's gate decides
 
+**Building runs other people's code.** A Lean file can run any program while it is
+compiled, and these commands build what is merged here, which nobody has reviewed. They
+do it in a sandbox, for which they need `bwrap` (`apt install bubblewrap`). Without it
+they stop, and say so. It needs Linux: on macOS, work in a Linux virtual machine.
+`--unconfined` goes on without the sandbox, and then that code can read and change
+whatever you can: use it only on a machine that holds nothing of yours. The same goes
+for building a clone of this project yourself with `lake build`, or opening its files
+in an editor: neither uses the sandbox.
+
 `claim --needs A B` starts a plan with new interfaces `A` and `B`. The commands need
 the `gh` command, signed in. You can also do all of it by hand: a draft pull request
 whose description has the line `Claims: <interface>`, then the file, then mark it

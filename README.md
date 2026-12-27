@@ -64,11 +64,24 @@ whose plan mode is the same idea in hole form.
 ## Running it
 
 Needs Lean v4.36.0 (through `elan`), Python 3.11 or later and git 2.38 or
-later. The strong tier also needs `bwrap` (the `bubblewrap` package); without
-it links are made at level `compiled`, its tests are skipped, builds of
-contributed code are not confined, and a project with dependencies is
-refused. All of this is on GitHub's hosted Ubuntu runner as it comes:
-`.github/workflows/ci.yml` builds rave and runs the tests there.
+later. Building contributed code, and the strong tier, also need `bwrap`
+(`apt install bubblewrap`). All of this is on GitHub's hosted Ubuntu runner
+as it comes: `.github/workflows/ci.yml` builds rave and runs the tests there.
+
+**Building runs other people's code.** A Lean file can run any program while
+it is compiled, and `check`, `send`, `work --fresh` and `worker` first build
+what is merged on main, which a gate accepted and nobody reviewed. rave does
+this in a sandbox made with `bwrap`: no network, and of your own files only
+the tree being built, its dependencies and Lean. Where `bwrap` is missing or
+does not work, these commands, and the bot's, stop and say so. `bwrap` needs
+Linux: on macOS, run rave in a Linux virtual machine. (A container is often
+not enough, since `bwrap` has to be allowed to make namespaces in it.)
+`--unconfined`, or `RAVE_UNCONFINED=1` in the environment, goes on without
+the sandbox: contributed code then runs with your account's access to your
+files, keys and network. That is for a machine that holds nothing of yours,
+such as one made for the purpose. Links are then made at level `compiled`,
+and a project with dependencies is still refused. `check` says whether the
+build was confined.
 
     lake build                                   # rave-core, rave-probe, rave-export, rave-gen
     python3 -m rave selfcheck                    # the core's checks on generated cases
