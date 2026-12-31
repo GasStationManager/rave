@@ -1,0 +1,9 @@
+backend = "djinn"
+# Lean over Aeneas (Djinn's default). Set proof_backend = "verus" for Verus.
+proof_backend = "lean"
+roots = ["Spec.double"]
+
+[gate]
+# Plans merge after cargo check against stubs. The composition proof is a
+# later contribution on the assembled crate.
+defer_composition = true

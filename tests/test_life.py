@@ -35,7 +35,7 @@ class Life(ProjectCase):
         self.assertEqual(s["solved_roots"], [])
         self.assertEqual(s["contributions"],
                          [{"id": p1, "provides": "Spec.PayAll", "requires": [w], "imports": [],
-                           "verified": False}])
+                           "verified": False, "composition": "proved"}])
 
         # P2: a plan that goes nowhere, merged before any fill exists.
         p2 = self.merge("mallory", lambda n: {f"Contrib/P{n}.lean": fill_in(IDENTITY, n, W=p1)})

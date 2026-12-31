@@ -20,10 +20,12 @@ structure Witness where
 def established (ws : List Witness) (i : Iface) : Bool :=
   ws.any (·.iface == i)
 
-/-- `c` can establish something new: all it requires is established and what
-it provides is not. -/
+/-- `c` can establish something new: its composition is proved, all it
+requires is established, and what it provides is not. A Djinn plan whose
+composition proof is still pending stays unready even after its children
+are solved. -/
 def ready (ws : List Witness) (c : Contribution) : Bool :=
-  !established ws c.provides && c.requires.all (established ws)
+  c.composition == .proved && !established ws c.provides && c.requires.all (established ws)
 
 /-- Keep the lowest id per interface among the contributions ready in one
 round. -/
@@ -168,6 +170,10 @@ structure Status where
   /-- `⊥` is solved: the gate accepted something false. -/
   alarm : Bool
   solvedRoots : List Iface
+  /-- Plans whose parent is still open, whose children are solved, and
+  whose composition proof is still owed. The parent is not solved until
+  that proof is a merged, proved contribution. -/
+  compositionPending : List Nat
   deriving Repr
 
 def status (roots : List Iface) (cs : List Contribution) : Status :=
@@ -181,7 +187,10 @@ def status (roots : List Iface) (cs : List Contribution) : Status :=
     dead := (cs.filter (dead f)).map (·.id)
     open_ := (needed roots cs f).filter (isOpen f)
     alarm := f.alarm
-    solvedRoots := roots.filter (established ws) }
+    solvedRoots := roots.filter (established ws)
+    compositionPending := (cs.filter fun c =>
+      c.composition == .pending && !established ws c.provides &&
+        c.requires.all (established ws)).map (·.id) }
 
 /-- What an excision of `id` removes: it, and every contribution that imports
 something removed. -/

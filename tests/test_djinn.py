@@ -1,0 +1,276 @@
+"""The Djinn backend: path rules, deferred composition, and the example plan."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+from support import make_project, offer
+from rave import djinn, shell
+from rave.bot import Bot
+from rave.shell import Hub
+
+ROOT = Path(__file__).resolve().parent.parent
+EXAMPLE = ROOT / "examples" / "djinn" / "distinct-sum"
+
+DEDUP = '''use djinn::djinn;
+djinn! {
+    pub fn dedup(v: &[u32]) -> r: Vec<u32> {
+        r.len() <= v.len();
+    }
+}
+'''
+
+SUM = '''use djinn::djinn;
+djinn! {
+    pub fn sum(v: &[u32]) -> r: u64 {
+        r == v.iter().map(|x| *x as u64).sum();
+    }
+}
+'''
+
+PLAN = (EXAMPLE / "plan.rs").read_text()
+
+
+def djinn_project(dir: Path) -> tuple[Hub, Bot]:
+    src = dir / "src"
+    src.mkdir()
+    (src / "rave.toml").write_text((EXAMPLE / "rave.toml").read_text())
+    (src / "Spec").mkdir()
+    (src / "Spec" / "distinct_sum.rs").write_text((EXAMPLE / "Spec" / "distinct_sum.rs").read_text())
+    return make_project(dir / "hosted", source=src)
+
+
+class SpecParse(unittest.TestCase):
+    def test_root_signature(self):
+        fns = djinn.parse_fns((EXAMPLE / "Spec" / "distinct_sum.rs").read_text())
+        names = [f["name"] for f in fns]
+        self.assertIn("distinct_sum", names)
+        sig = next(f for f in fns if f["name"] == "distinct_sum")
+        self.assertIn("distinct_sum", sig["rust"])
+        self.assertIn("u64", sig["rust"])
+
+    def test_stub_uses_unimplemented(self):
+        stub = djinn.stub_fn({"rust": "pub fn dedup(v: &[u32]) -> Vec<u32>", "name": "dedup"})
+        self.assertIn("unimplemented!", stub)
+        self.assertIn("pub fn dedup", stub)
+
+    def test_default_lean_gate_unchanged(self):
+        c = shell.core({"op": "config", "config": {}})
+        self.assertEqual(c["import_roots"], ["Init", "Std"])
+        self.assertNotIn("Lean.Elab.PartialFixpoint.eqnInfoExt", c["extensions"])
+        self.assertNotIn("rust_loop", c["extensions"])
+
+    def test_aeneas_profile_is_opt_in(self):
+        plain = djinn.apply_profile({"backend": "lean", "gate": {}})
+        self.assertEqual(plain.get("gate"), {})
+        widened = djinn.apply_profile({"backend": "lean", "gate": {"profile": "aeneas"}})
+        self.assertIn("Aeneas", widened["gate"]["import_roots"])
+        self.assertIn("Lean.Elab.PartialFixpoint.eqnInfoExt", widened["gate"]["extra_extensions"])
+        # Defaults of a project that did not ask are not rewritten in the core.
+        c = shell.core({"op": "config", "config": {}})
+        self.assertEqual(c["axioms"], ["propext", "Classical.choice", "Quot.sound"])
+
+
+class PendingComposition(unittest.TestCase):
+    def test_pending_plan_does_not_solve(self):
+        fill = {"id": 2, "provides": "A", "requires": [], "imports": [], "verified": False,
+                "composition": "proved"}
+        plan = {"id": 1, "provides": "R", "requires": ["A"], "imports": [], "verified": False,
+                "composition": "pending"}
+        s = shell.core({"op": "status", "roots": ["R"], "contributions": [plan, fill]})
+        self.assertEqual(s["solved_roots"], [])
+        self.assertIn(1, s["composition_pending"])
+        proved = {**plan, "id": 3, "composition": "proved"}
+        s2 = shell.core({"op": "status", "roots": ["R"], "contributions": [plan, fill, proved]})
+        self.assertEqual(s2["solved_roots"], ["R"])
+
+    def test_lean_contribution_defaults_to_proved(self):
+        c = {"id": 1, "provides": "R", "requires": [], "imports": [], "verified": False}
+        s = shell.core({"op": "status", "roots": ["R"], "contributions": [c]})
+        self.assertEqual(s["solved_roots"], ["R"])
+        self.assertEqual(s.get("composition_pending"), [])
+
+
+class GatePaths(unittest.TestCase):
+    def test_lean_path_still_refuses_rust(self):
+        r = shell.core({"op": "gate", "pr": 1, "changes": [
+            {"path": "Contrib/P1/claim.toml", "status": "A", "mode": "100644"}],
+            "base_files": ["rave.toml"], "roots": ["Spec.Pos"], "config": {},
+            "mergeable": True})
+        self.assertEqual(r["decision"], "refuse")
+        self.assertEqual(r["code"], "path_not_allowed")
+
+    def test_djinn_scope_asks_to_build(self):
+        r = shell.core(djinn.gate_request(
+            1, ["rave.toml", "Spec/distinct_sum.rs"], ["Spec.distinct_sum"],
+            [{"path": "Iface/P1/dedup.rs", "status": "A", "mode": "100644"}], True))
+        self.assertEqual(r["decision"], "need_build")
+
+    def test_report_is_not_evidence(self):
+        r = shell.core(djinn.gate_request(
+            1, ["rave.toml", "Spec.distinct_sum.rs"], ["Spec.distinct_sum"],
+            [{"path": "Contrib/P1/claim.toml", "status": "A", "mode": "100644"}],
+            True, built=True,
+            observation={"claim_ok": True, "kind": "fill", "provides": "Spec.distinct_sum",
+                         "requires": [], "iface_ok": True, "check_ok": True,
+                         "verify_ok": True, "report_ignored": False}))
+        self.assertEqual(r["decision"], "refuse")
+
+
+class ExamplePlan(unittest.TestCase):
+    def test_plan_checks_against_stubs_and_stays_pending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hub, bot = djinn_project(Path(tmp))
+            n = bot.open_pr("alice")
+            files = {
+                f"Iface/P{n}/dedup.rs": DEDUP,
+                f"Iface/P{n}/sum.rs": SUM,
+                f"Contrib/P{n}/claim.toml": (
+                    f'kind = "plan"\nprovides = "Spec.distinct_sum"\n'
+                    f'requires = ["Iface.P{n}.dedup", "Iface.P{n}.sum"]\n'
+                ),
+                f"Contrib/P{n}/plan.rs": PLAN,
+                # A fake PASS report must not help a fill; here it must not
+                # change a plan's early check either.
+                f"Contrib/P{n}/djinn/report.toml": "[run]\npass = true\n",
+            }
+            r = bot.submit(n, offer(hub, hub.rev("refs/heads/main"), files))
+            self.assertEqual(r["decision"], "accept", r)
+            s = bot.status()
+            self.assertEqual(s["solved_roots"], [])
+            self.assertIn("Iface.P{n}.dedup".format(n=n), s["open"])
+            self.assertIn("Iface.P{n}.sum".format(n=n), s["open"])
+            # Children are not filled, so composition is not yet pending.
+            self.assertEqual(s.get("composition_pending"), [])
+
+    def test_ill_typed_plan_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hub, bot = djinn_project(Path(tmp))
+            n = bot.open_pr("mallory")
+            files = {
+                f"Iface/P{n}/dedup.rs": DEDUP,
+                f"Iface/P{n}/sum.rs": SUM,
+                f"Contrib/P{n}/claim.toml": (
+                    f'kind = "plan"\nprovides = "Spec.distinct_sum"\n'
+                    f'requires = ["Iface.P{n}.dedup", "Iface.P{n}.sum"]\n'
+                ),
+                f"Contrib/P{n}/plan.rs": "pub fn distinct_sum(v: &[u32]) -> u64 { dedup(v) }\n",
+            }
+            r = bot.submit(n, offer(hub, hub.rev("refs/heads/main"), files))
+            self.assertEqual(r["decision"], "refuse", r)
+
+    def test_fill_without_verify_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hub, bot = djinn_project(Path(tmp))
+            n = bot.open_pr("bob")
+            files = {
+                f"Contrib/P{n}/claim.toml": 'kind = "fill"\nprovides = "Spec.distinct_sum"\nrequires = []\n',
+                f"Contrib/P{n}/Cargo.toml": '[package]\nname = "x"\nversion = "0.1.0"\nedition = "2021"\n',
+                f"Contrib/P{n}/src/lib.rs": "pub fn distinct_sum(v: &[u32]) -> u64 { 0 }\n",
+                f"Contrib/P{n}/djinn/report.toml": "[run]\npass = true\n",
+            }
+            r = bot.submit(n, offer(hub, hub.rev("refs/heads/main"), files))
+            self.assertEqual(r["decision"], "refuse", r)
+
+
+def tree_files(root: Path, prefix: str) -> dict[str, str]:
+    out = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            out[f"{prefix}/{p.relative_to(root).as_posix()}"] = p.read_text()
+    return out
+
+
+class DoubleEndToEnd(unittest.TestCase):
+    """Plan, filled child, deferred composition, through the Djinn gate."""
+
+    def test_plan_fill_and_composition_solve_the_root(self):
+        example = ROOT / "examples" / "djinn" / "double"
+        if djinn.djinn_cmd() is None or djinn.djinn_lib() is None:
+            self.skipTest("cargo-djinn is not installed")
+        if not os.environ.get("DJINN_AENEAS"):
+            self.skipTest("Aeneas is not on the environment")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            src.mkdir()
+            (src / "rave.toml").write_text((example / "rave.toml").read_text())
+            (src / "Spec").mkdir()
+            (src / "Spec" / "double.rs").write_text((example / "Spec" / "double.rs").read_text())
+            hub, bot = make_project(Path(tmp) / "hosted", source=src)
+
+            plan_pr = bot.open_pr("alice")
+            plan = bot.submit(plan_pr, offer(hub, hub.rev("refs/heads/main"), {
+                f"Iface/P{plan_pr}/add.rs": (example / "add.rs").read_text(),
+                f"Contrib/P{plan_pr}/claim.toml": (
+                    f'kind = "plan"\nprovides = "Spec.double"\n'
+                    f'requires = ["Iface.P{plan_pr}.add"]\n'
+                ),
+                f"Contrib/P{plan_pr}/plan.rs": (example / "plan.rs").read_text(),
+            }))
+            self.assertEqual(plan["decision"], "accept", plan)
+            s = bot.status()
+            self.assertEqual(s["solved_roots"], [])
+            self.assertIn(f"Iface.P{plan_pr}.add", s["open"])
+
+            fill_pr = bot.open_pr("bob")
+            fill_files = tree_files(example / "fills" / "add", f"Contrib/P{fill_pr}")
+            fill_files[f"Contrib/P{fill_pr}/claim.toml"] = (
+                f'kind = "fill"\nprovides = "Iface.P{plan_pr}.add"\nrequires = []\n'
+            )
+            fill_files[f"Contrib/P{fill_pr}/djinn/report.toml"] = "[run]\npass = true\n"
+            fill = bot.submit(fill_pr, offer(hub, hub.rev("refs/heads/main"), fill_files))
+            self.assertEqual(fill["decision"], "accept", fill)
+            s = bot.status()
+            self.assertEqual(s["solved_roots"], [])
+            self.assertIn(plan_pr, s["composition_pending"])
+
+            bad = bot.open_pr("mallory")
+            refused = bot.submit(bad, offer(hub, hub.rev("refs/heads/main"), {
+                f"Contrib/P{bad}/claim.toml": (
+                    f'kind = "composition"\nprovides = "Spec.double"\n'
+                    f'requires = ["Iface.P{plan_pr}.add"]\n'
+                    f'plan = {plan_pr}\n'
+                    f'[fills]\n"Iface.P{plan_pr}.add" = {fill_pr}\n'
+                ),
+                f"Contrib/P{bad}/djinn/report.toml": "[run]\npass = true\n",
+            }))
+            self.assertEqual(refused["decision"], "refuse", refused)
+
+            comp_pr = bot.open_pr("carol")
+            comp_files = tree_files(example / "composition", f"Contrib/P{comp_pr}")
+            comp_files[f"Contrib/P{comp_pr}/claim.toml"] = (
+                f'kind = "composition"\nprovides = "Spec.double"\n'
+                f'requires = ["Iface.P{plan_pr}.add"]\n'
+                f'plan = {plan_pr}\n'
+                f'[fills]\n"Iface.P{plan_pr}.add" = {fill_pr}\n'
+            )
+            comp = bot.submit(comp_pr, offer(hub, hub.rev("refs/heads/main"), comp_files))
+            self.assertEqual(comp["decision"], "accept", comp)
+            s = bot.status()
+            self.assertEqual(s["solved_roots"], ["Spec.double"])
+            self.assertEqual(s.get("composition_pending"), [])
+            linked = bot.link("Spec.double")
+            self.assertTrue(linked["ok"], linked)
+
+
+class ClampVerify(unittest.TestCase):
+    """Re-run Djinn's verifier on its own clamp example, when the tools exist."""
+
+    def test_gate_reruns_verify_and_ignores_report(self):
+        crate = Path(os.environ.get("RAVE_DJINN_CLAMP", "/tmp/src/rust-djinn/example/clamp"))
+        if djinn.djinn_cmd() is None or not (crate / "Cargo.toml").is_file():
+            self.skipTest("cargo-djinn or the clamp example is not installed")
+        if not os.environ.get("DJINN_AENEAS"):
+            self.skipTest("Aeneas is not on the environment")
+        # Verify in place: the clamp crate names Charon by a relative path.
+        ok, log = djinn.run_verify(crate, "lean", 180)
+        self.assertTrue(ok, log[-2000:])
+
+
+if __name__ == "__main__":
+    unittest.main()

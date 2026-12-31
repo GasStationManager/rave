@@ -77,14 +77,26 @@ instance : FromJson GateInput where
     mergeable := ← fieldD j "mergeable" true,
     tampered := ← fieldD j "tampered" [], probes := ← fieldD j "probes" [] }
 
+def compositionOf (j : Json) : Except String Composition := do
+  match ← fieldD j "composition" "proved" with
+  | "proved" => pure .proved
+  | "pending" => pure .pending
+  | other => throw s!"unknown composition {other}"
+
+def compositionJson : Composition → Json
+  | .proved => "proved"
+  | .pending => "pending"
+
 instance : FromJson Contribution where
   fromJson? j := return {
     id := ← field j "id", provides := ← field j "provides", requires := ← field j "requires",
-    imports := ← fieldD j "imports" [], verified := ← fieldD j "verified" false }
+    imports := ← fieldD j "imports" [], verified := ← fieldD j "verified" false,
+    composition := ← compositionOf j }
 
 instance : ToJson Contribution where
   toJson c := Json.mkObj [("id", c.id), ("provides", c.provides), ("requires", toJson c.requires),
-    ("imports", toJson c.imports), ("verified", c.verified)]
+    ("imports", toJson c.imports), ("verified", c.verified),
+    ("composition", compositionJson c.composition)]
 
 instance : ToJson Witness where
   toJson w := Json.mkObj [("iface", w.iface), ("contrib", w.contrib), ("round", w.round)]
@@ -102,7 +114,31 @@ instance : ToJson Status where
   toJson s := Json.mkObj [("witnesses", toJson s.witnesses), ("refuted", toJson s.refuted),
     ("refutations", Json.mkObj (s.refutations.map fun (i, used) => (i, toJson used))),
     ("dead", toJson s.dead), ("open", toJson s.open_), ("alarm", s.alarm),
-    ("solved_roots", toJson s.solvedRoots)]
+    ("solved_roots", toJson s.solvedRoots),
+    ("composition_pending", toJson s.compositionPending)]
+
+instance : FromJson Djinn.Observation where
+  fromJson? j := return {
+    claimOk := ← field j "claim_ok", kind := ← field j "kind",
+    provides := ← field j "provides", requires := ← fieldD j "requires" [],
+    ifaceOk := ← fieldD j "iface_ok" true, checkOk := ← fieldD j "check_ok" false,
+    verifyOk := ← fieldD j "verify_ok" false, reportIgnored := ← fieldD j "report_ignored" false }
+
+instance : FromJson Djinn.GateInput where
+  fromJson? j := return {
+    pr := ← field j "pr", changes := ← field j "changes", baseFiles := ← field j "base_files",
+    roots := ← field j "roots", mergeable := ← fieldD j "mergeable" true,
+    built := ← optField j "built", observation := ← optField j "observation" }
+
+def djinnDecisionJson : Djinn.Decision → Json
+  | .refuse r => Json.mkObj [("decision", "refuse"), ("code", r.code.toString), ("detail", r.detail)]
+  | .needBuild => Json.mkObj [("decision", "need_build"), ("modules", toJson ([] : List String))]
+  | .accept a => Json.mkObj [("decision", "accept"), ("kind", a.kind.toString),
+      ("ifaces", toJson a.ifaces), ("manifest", match a.manifest with | some m => toJson m | none => .null)]
+
+def djinnClaims (j : Json) : Except String (List (Nat × Djinn.Observation)) := do
+  let xs : List Json ← field j "claims"
+  xs.mapM fun x => return (← field x "id", ← FromJson.fromJson? x)
 
 def decisionJson : Decision → Json
   | .refuse r => Json.mkObj [("decision", "refuse"), ("code", r.code.toString), ("detail", r.detail)]
@@ -124,6 +160,14 @@ def selectionOf (j : Json) (cs : List Contribution) : Except String Selection :=
 def handle (j : Json) : Except String Json := do
   match ← field (α := String) j "op" with
   | "gate" => return decisionJson (gate (← FromJson.fromJson? j))
+  | "djinn_gate" => return djinnDecisionJson (Djinn.gate (← FromJson.fromJson? j))
+  | "djinn_manifests" =>
+    let (ok, bad) := Djinn.manifestsOf (← field j "roots") (← field j "base_files") (← djinnClaims j)
+    return Json.mkObj [("contributions", toJson ok), ("refused", toJson bad)]
+  | "djinn_excise" =>
+    let files : List String ← field j "base_files"
+    let ids : List Nat ← field j "ids"
+    return Json.mkObj [("paths", toJson (Djinn.excisePaths files ids))]
   | "config" =>
     -- The policy in force, defaults filled in.
     let c : Config ← field j "config"

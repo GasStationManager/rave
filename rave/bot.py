@@ -18,7 +18,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import shell
+from . import djinn, shell
 from .shell import Hub, ShellError, core
 
 class Bot:
@@ -255,7 +255,7 @@ class Bot:
     # ---- the gate -------------------------------------------------------
 
     def observe(self, pr: int, main: str, head: str) -> tuple[dict, str | None]:
-        cfg = self.hub.config(main)
+        cfg = djinn.apply_profile(self.hub.config(main))
         tree = self.hub.merge_tree(main, head)
         request = {
             "op": "gate", "pr": pr,
@@ -324,6 +324,12 @@ class Bot:
                         "was": (e.get("decision") or {}).get("decision") if e["event"] == "gate" else "accept"}
         while True:
             main = self.hub.rev(self.main)
+            cfg = self.hub.config(main)
+            if djinn.is_djinn(cfg):
+                result = self._submit_djinn(pr, head, main, cfg, dry_run, past_holds, was_held)
+                if result.get("decision") == "raced":
+                    continue
+                return result
             shell.check_toolchain(self.hub, main)
             request, tree = self.observe(pr, main, head)
             reply = core(request)
@@ -400,11 +406,74 @@ class Bot:
 
     # ---- reading main back ---------------------------------------------
 
+    def _submit_djinn(self, pr: int, head: str, main: str, cfg: dict, dry_run: bool,
+                      past_holds: bool, was_held: dict | None) -> dict:
+        """Gate a Djinn pull request: path rules, then the checks of its kind."""
+        tree = self.hub.merge_tree(main, head)
+        changes = self.hub.changes(main, tree) if tree else []
+        request = djinn.gate_request(pr, self.hub.files(main), cfg.get("roots", []),
+                                     changes, tree is not None)
+        reply = core(request)
+        cand, build = None, None
+        try:
+            if reply["decision"] == "need_build":
+                cand = shell.fresh_dir(self.work)
+                self.hub.export(tree, cand)
+                t0 = time.monotonic()
+                try:
+                    obs = djinn.observe_pr(cand, pr, changes, cfg, self.build_timeout)
+                    ok = True
+                    log = ""
+                except ShellError as e:
+                    obs, ok, log = None, False, str(e)
+                build = {"ok": ok, "seconds": round(time.monotonic() - t0, 2),
+                         "log_tail": "" if ok else log[-2000:]}
+                request = djinn.gate_request(pr, self.hub.files(main), cfg.get("roots", []),
+                                             changes, True, built=ok, observation=obs)
+                reply = core(request)
+            self.record("gate", pr=pr, author=self.author_of(pr), head=head, base=main,
+                        changes=changes, decision=reply, build=build, dry_run=dry_run)
+            result = {"pr": pr, "head": head, "base": main, **reply, "build": build}
+            if reply["decision"] != "accept" or dry_run:
+                return result
+            rule = self.hub.config(main).get("merge") or {}
+            if rule and not past_holds:
+                if self.merge_facts is None:
+                    raise ShellError("this project holds merges ([merge] in rave.toml on main), and this bot "
+                                     "was not told how to read what it asks about (--merge-facts)")
+                facts = self.merge_facts(pr, head)
+                hold = core({"op": "hold", "merge": rule, **facts})
+                if not hold["merge"]:
+                    self.record("held", pr=pr, head=head, base=main, reasons=hold["reasons"])
+                    return {**result, "decision": "held", "reasons": hold["reasons"],
+                            "repeat": bool(was_held) and was_held.get("reasons") == hold["reasons"]}
+            commit = self.hub.commit_tree(tree, [main, head], f"Merge P{pr}")
+            self.before_merge(pr)
+            if not self.hub.cas(self.main, commit, main):
+                self.record("raced", pr=pr, base=main)
+                return {"pr": pr, "head": head, "decision": "raced"}
+            self.record("merged", pr=pr, commit=commit, base=main, head=head,
+                        **({"past_holds": True} if rule and past_holds else {}))
+            return {**result, "commit": commit}
+        finally:
+            if cand:
+                shell.remove(cand)
+
     def contributions(self, main: str | None = None) -> dict:
         """The manifests of the contributions on main, from main alone."""
         main = main or self.hub.rev(self.main)
         cfg = self.hub.config(main)
         files = self.hub.files(main)
+        if djinn.is_djinn(cfg):
+            tmp = shell.fresh_dir(self.work)
+            try:
+                self.hub.export(main, tmp)
+                reply = djinn.manifests_from_tree(tmp, files, cfg.get("roots", []))
+            finally:
+                shell.remove(tmp)
+            return {"main": main, "roots": cfg.get("roots", []), "files": files,
+                    "config": cfg.get("gate", {}), "broken": {"modules": [], "removed": []},
+                    **reply}
         missing = shell.unbuilt(self.built(main), shell.modules_in(files))
         mods = [m for m in shell.modules_in(files) if m.startswith("Contrib.") and m not in missing]
         probes = shell.probe(self._search_path(main), mods, cfg.get("gate", {}), self.build_timeout)
@@ -449,6 +518,8 @@ class Bot:
     def _link(self, root: str, level: str, selection: list | None) -> dict:
         c = self.contributions()
         main, files = c["main"], c["files"]
+        if djinn.is_djinn(self.hub.config(main)):
+            return self._link_djinn(root, c)
         entry = next((p for p in self.hub.config(main).get("program", []) if p["root"] == root), None)
         revision = self._next_revision(main)
         request = {"op": "link", "contributions": c["contributions"], "root": root,
@@ -573,6 +644,24 @@ class Bot:
                 shell.remove(d)
         self.record("link", **result)
         return {**result, "text": plan["text"]}
+
+    def _link_djinn(self, root: str, c: dict) -> dict:
+        """Assemble a Djinn root from witnesses. The composition proof must
+        already be a merged, proved contribution: a pending plan does not
+        solve the root, so the core's link finds no witness until then."""
+        request = {"op": "link", "contributions": c["contributions"], "root": root,
+                   "level": "compiled", "revision": 0, "base_files": c["files"],
+                   "config": c["config"]}
+        plan = core(request)
+        if not plan["ok"]:
+            self.record("link", root=root, base=c["main"], ok=False, reason="no link")
+            return {"ok": False, "reason": "no link"}
+        self.record("link", root=root, base=c["main"], ok=True, backend="djinn",
+                    bindings=plan["bindings"])
+        return {"ok": True, "root": root, "bindings": plan["bindings"],
+                "backend": "djinn",
+                "note": "Djinn link is the assembled crate; the composition contribution "
+                        "already re-ran verification. Lean comparator is not used."}
 
     # ---- programs -------------------------------------------------------
 
@@ -704,6 +793,9 @@ class Bot:
         else:
             reply = core({"op": "excise", "contributions": c["contributions"], "id": pr,
                           "base_files": c["files"]})
+        if djinn.is_djinn(self.hub.config(main)) and reply.get("removed"):
+            extra = core({"op": "djinn_excise", "base_files": c["files"], "ids": reply["removed"]})
+            reply = {**reply, "paths": extra["paths"]}
         if not reply["removed"]:
             return {**reply, "commit": None}
         tree = self.hub.edit_tree(main, {}, reply["paths"])

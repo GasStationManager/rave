@@ -1678,6 +1678,14 @@ executable functions. The escape inventory (`assume`, `external_body`,
 `admit`) has to be computed from the source and held to a whitelist. This is
 a sketch; nothing was run.
 
+A first backend for Rust components specified in
+[rust-djinn](https://github.com/shenniger/rust-djinn) is described in
+[DJINN.md](DJINN.md). Interfaces are Djinn declarations. Fills are
+re-verified by the gate. Plans may merge after `cargo check` against stubs,
+with the composition proof deferred: that is weaker than the parametric
+barrier of §4.2, and it is marked in the data model (`composition =
+pending`). The Lean path is unchanged.
+
 ## 11. Measured and not measured
 
 Compiled on Lean v4.36.0 (`examples/lean/check.sh`, 13 checks): the three rows
