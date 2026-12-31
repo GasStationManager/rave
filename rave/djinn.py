@@ -1,8 +1,9 @@
 """The Djinn backend: observations for the core, and the checks it asks for.
 
 The shell re-runs `cargo check` for a plan and `cargo djinn verify` for a
-fill or a composition. It never treats a contributor's `djinn/report.toml`
-as evidence. Decisions stay in `RaveCore.Djinn`.
+fill or a composition. On the Verus proof backend a plan is also checked
+against gate-generated child contracts. It never treats a contributor's
+`djinn/report.toml` as evidence. Decisions stay in `RaveCore.Djinn`.
 """
 
 from __future__ import annotations
@@ -40,6 +41,31 @@ AENEAS_EXTRA_EXTENSIONS = [
 ]
 #: Djinn's Lean audit allows this platform axiom in addition to Lean's three.
 AENEAS_AXIOMS = ["propext", "Classical.choice", "Quot.sound", "Djinn.Vocab.platform_64"]
+
+#: Official Verus release that matches rust-djinn's `vstd` pin.
+VERUS_RELEASE = "0.2026.10.26.d17fbd0"
+VSTD_PIN = "=0.0.0-2026-10-25-0158"
+VERUS_ZIP_SHA256 = "361674d05f0c1b2c9c3f4d5bc56a8fb2ab9241ed0cceca27780668c292bb4940"
+
+#: Same escape tokens Djinn's Verus audit refuses in implementer files.
+VERUS_BANNED_IDENTS = {
+    "unsafe", "assume", "admit", "axiom", "assume_specification", "external",
+    "external_body", "external_fn_specification", "external_type_specification",
+    "external_trait_specification", "external_trait_blanket",
+    "external_trait_extension", "external_derive",
+    "exec_allows_no_decreases_clause", "assume_termination", "trusted",
+    "accept_recursive_types", "when_used_as_spec", "inline_air_stmt",
+    "macro_rules", "macro_export", "cfg", "cfg_attr", "extern", "no_mangle",
+    "link_section", "export_name", "link_name", "global_allocator",
+    "panic_handler", "no_std", "no_core", "feature", "static", "Drop",
+    "pervasive", "print_u64", "verus_verify", "verus_spec", "proof_with",
+    "proof_decl", "dual_spec",
+}
+VERUS_BANNED_MACROS = {
+    "include", "include_str", "include_bytes", "env", "option_env", "cfg",
+    "file", "line", "column", "module_path", "concat", "stringify",
+    "compile_error",
+}
 
 
 def is_djinn(cfg: dict) -> bool:
@@ -269,6 +295,86 @@ def prepare_crate(crate: Path) -> None:
     manifest.write_text(text)
 
 
+def verus_bin() -> str | None:
+    """The pinned Verus driver. A contribution's `verus =` path is ignored."""
+    cands = []
+    for key in ("RAVE_VERUS", "DJINN_VERUS"):
+        env = os.environ.get(key)
+        if env:
+            cands.append(env)
+    which = shutil.which("verus")
+    if which:
+        cands.append(which)
+    cands.append(str(Path.home() / ".local" / f"verus-{VERUS_RELEASE}" / "verus"))
+    cands.append("/tmp/src/rust-djinn/tools/verus/verus")
+    for cand in cands:
+        if cand and Path(cand).is_file():
+            return cand
+    return None
+
+
+def verus_release_ok(binary: str) -> bool:
+    rc, log = run_bounded([binary, "--version"], Path(binary).resolve().parent, 30)
+    text = log if isinstance(log, str) else log.decode(errors="replace")
+    return rc == 0 and VERUS_RELEASE in text
+
+
+def pin_verus(crate: Path) -> None:
+    """Force the crate to the gate's Verus binary and `vstd` pin."""
+    binary = verus_bin()
+    if binary is None:
+        raise ShellError("Verus is not installed; set RAVE_VERUS or DJINN_VERUS")
+    if not verus_release_ok(binary):
+        raise ShellError(f"Verus at {binary} is not release {VERUS_RELEASE}")
+    manifest = crate / "Cargo.toml"
+    text = manifest.read_text()
+    if VSTD_PIN not in text and "0.0.0-2026-10-25-0158" not in text:
+        raise ShellError(f"{manifest} must pin vstd = \"{VSTD_PIN}\"")
+    if re.search(r'(?m)^\s*verus\s*=', text):
+        text = re.sub(r'(?m)^\s*verus\s*=\s*"[^"]*"', f'verus = "{binary}"', text, count=1)
+    elif "[package.metadata.djinn]" in text:
+        text = text.replace("[package.metadata.djinn]",
+                            f'[package.metadata.djinn]\nverus = "{binary}"', 1)
+    else:
+        text += f'\n[package.metadata.djinn]\nbackend = "verus"\nverus = "{binary}"\n'
+    if "backend" not in text:
+        text = text.replace("[package.metadata.djinn]",
+                            '[package.metadata.djinn]\nbackend = "verus"', 1)
+    manifest.write_text(text)
+
+
+def audit_verus_text(text: str) -> str | None:
+    """Return a banned token, or None. The lifetime `'static` is allowed."""
+    cleaned = text.replace("'static", "")
+    for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", cleaned):
+        if tok in VERUS_BANNED_IDENTS or "_VERUS_" in tok:
+            return tok
+    for mac in VERUS_BANNED_MACROS:
+        if re.search(rf"\b{mac}\s*!", cleaned):
+            return f"{mac}!"
+    return None
+
+
+def audit_verus_tree(root: Path) -> str | None:
+    """Audit every regular file a contributor shipped, except reports."""
+    if not root.exists():
+        return None
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.name == "report.toml":
+            continue
+        if path.suffix not in {".rs", ".toml", ""} and path.name not in {"mod.rs"}:
+            # Still read unknown files: a #[path] target can be any name.
+            pass
+        try:
+            text = path.read_text()
+        except UnicodeDecodeError:
+            return f"{path.name} is not text"
+        hit = audit_verus_text(text)
+        if hit:
+            return f"{path.relative_to(root)}: {hit}"
+    return None
+
+
 def crate_spec(crate: Path) -> str:
     path = crate / "src" / "spec.rs"
     if not path.is_file():
@@ -283,10 +389,14 @@ def specs_match(expected: str, got: str) -> bool:
     return norm(expected) == norm(got)
 
 
-def fill_solution(tree: Path, fid: int) -> str:
+def fill_solution(tree: Path, fid: int, backend: str = "lean") -> str:
     root = tree / "Contrib" / f"P{fid}"
-    for cand in (root / "djinn" / "solution" / "mod.rs", root / "src" / "lib.rs",
-                 root / "fill.rs", root / "solution.rs"):
+    cands = []
+    if backend == "verus":
+        cands.append(root / "djinn" / "verus" / "solution" / "mod.rs")
+    cands.extend((root / "djinn" / "solution" / "mod.rs", root / "src" / "lib.rs",
+                  root / "fill.rs", root / "solution.rs"))
+    for cand in cands:
         if cand.is_file():
             return cand.read_text()
     raise ShellError(f"fill P{fid} has no Rust solution")
@@ -315,11 +425,16 @@ def run_verify(crate: Path, backend: str, timeout: float) -> tuple[bool, str]:
         return False, "cargo-djinn is not installed; the gate cannot re-run verification"
     try:
         prepare_crate(crate)
+        if backend == "verus":
+            pin_verus(crate)
     except ShellError as e:
         return False, str(e)
     args = [*cmd, "verify"]
+    env = None
     if backend == "verus":
         args += ["--backend", "verus"]
+        binary = verus_bin()
+        env = {"DJINN_VERUS": binary or "", "RAVE_VERUS": binary or ""}
     # Djinn's Lean sandbox may read ~/.gitconfig and nothing else of Git's
     # configuration. An `insteadOf` rewrite makes sandboxed lake try to write
     # a package remote and fail. Swap in a config without such rewrites for
@@ -331,7 +446,7 @@ def run_verify(crate: Path, backend: str, timeout: float) -> tuple[bool, str]:
         if clean is not None:
             saved = home_cfg.read_text()
             home_cfg.write_text(clean.read_text())
-        rc, log = run_bounded(args, crate, timeout)
+        rc, log = run_bounded(args, crate, timeout, env=env)
     finally:
         if saved is not None:
             home_cfg.write_text(saved)
@@ -342,24 +457,76 @@ def run_verify(crate: Path, backend: str, timeout: float) -> tuple[bool, str]:
     return rc == 0, text
 
 
+def merged_spec(tree: Path, provides: str, requires: list[str]) -> str:
+    """Parent specification plus the children's, so an assembled crate can
+    call `crate::spec::<child>` and re-check each child against its interface."""
+    parts = [spec_text(tree, iface) for iface in requires]
+    parts.append(spec_text(tree, provides))
+    # Each interface file imports the macro. Repeating that import in one
+    # module makes rustc refuse to resolve `djinn::djinn`.
+    body = "\n\n".join(parts)
+    lines = []
+    seen_import = False
+    for line in body.splitlines():
+        if line.strip() == "use djinn::djinn;":
+            if seen_import:
+                continue
+            seen_import = True
+        lines.append(line)
+    if not seen_import:
+        lines.insert(0, "use djinn::djinn;")
+    return "\n".join(lines) + "\n"
+
+
 def assemble(tree: Path, dest: Path, provides: str, plan_pr: int, fills: dict[str, int],
-             composition_pr: int) -> Path:
+             composition_pr: int, backend: str = "lean",
+             requires: list[str] | None = None) -> Path:
     """Build a Djinn crate: child solutions, the plan, the parent spec, and
     the composition contribution's proofs."""
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "src").mkdir(exist_ok=True)
-    (dest / "djinn" / "solution").mkdir(parents=True, exist_ok=True)
-    parts = [fill_solution(tree, fid) for fid in fills.values()]
+    parts = [fill_solution(tree, fid, backend) for fid in fills.values()]
     parts.append(plan_source(tree, plan_pr))
-    (dest / "djinn" / "solution" / "mod.rs").write_text("\n\n".join(parts) + "\n")
+    if backend == "verus":
+        # One solution module: Djinn and rustc see every function in one `verus!`.
+        parts = [
+            "use vstd::prelude::*;\n\nverus! {\n"
+            + "\n".join(verus_block_body(p) for p in parts)
+            + "\n} // verus!\n"
+        ]
     (dest / "src" / "lib.rs").write_text("pub mod spec;\ndjinn::solution!();\n")
-    (dest / "src" / "spec.rs").write_text(spec_text(tree, provides))
     src = tree / "Contrib" / f"P{composition_pr}"
     cargo = src / "Cargo.toml"
+    ns = "".join(p.capitalize() for p in fn_name_of_iface(provides).split("_")) or "RaveLink"
+    if backend == "verus":
+        (dest / "djinn" / "verus" / "solution").mkdir(parents=True, exist_ok=True)
+        (dest / "djinn" / "verus" / "solution" / "mod.rs").write_text("\n\n".join(parts) + "\n")
+        kids = requires if requires is not None else list(fills)
+        (dest / "src" / "spec.rs").write_text(merged_spec(tree, provides, kids))
+        if cargo.is_file():
+            (dest / "Cargo.toml").write_text(cargo.read_text())
+        else:
+            binary = verus_bin() or "verus"
+            (dest / "Cargo.toml").write_text(
+                '[package]\nname = "rave_djinn_link"\nversion = "0.1.0"\nedition = "2021"\n\n'
+                f'[dependencies]\ndjinn = {{ path = "DJINN_LIB" }}\nvstd = "{VSTD_PIN}"\n\n'
+                '[package.metadata.djinn]\nspec = "src/spec.rs"\n'
+                f'namespace = "{ns}"\nbackend = "verus"\nverus = "{binary}"\n'
+            )
+        proofs = src / "djinn" / "verus" / "src" / "proofs.rs"
+        if proofs.is_file():
+            (dest / "djinn" / "verus" / "src").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(proofs, dest / "djinn" / "verus" / "src" / "proofs.rs")
+        helpers = src / "djinn" / "verus" / "src" / "proofs"
+        if helpers.is_dir():
+            shutil.copytree(helpers, dest / "djinn" / "verus" / "src" / "proofs", dirs_exist_ok=True)
+        return dest
+    (dest / "djinn" / "solution").mkdir(parents=True, exist_ok=True)
+    (dest / "djinn" / "solution" / "mod.rs").write_text("\n\n".join(parts) + "\n")
+    (dest / "src" / "spec.rs").write_text(spec_text(tree, provides))
     if cargo.is_file():
         (dest / "Cargo.toml").write_text(cargo.read_text())
     else:
-        ns = "".join(p.capitalize() for p in fn_name_of_iface(provides).split("_")) or "RaveLink"
         (dest / "Cargo.toml").write_text(
             '[package]\nname = "rave_djinn_link"\nversion = "0.1.0"\nedition = "2021"\n\n'
             '[dependencies]\ndjinn = { path = "DJINN_LIB" }\n\n'
@@ -370,6 +537,177 @@ def assemble(tree: Path, dest: Path, provides: str, plan_pr: int, fills: dict[st
     if proofs.is_dir():
         shutil.copytree(proofs, dest / "djinn" / "proofs", dirs_exist_ok=True)
     return dest
+
+
+def write_verus_plan_crate(tree: Path, dest: Path, provides: str, requires: list[str],
+                          plan_src: str) -> None:
+    """A crate the plan can type-check in: child signatures as `unimplemented!` stubs."""
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / "src").mkdir(exist_ok=True)
+    parent = find_sig(tree, provides)
+    if f"fn {parent['name']}" not in plan_src:
+        raise ShellError(f"the plan does not define `{parent['name']}`")
+    stubs = []
+    for iface in requires:
+        sig = find_sig(tree, iface)
+        stubs.append(f"    {sig['rust']} {{\n        unimplemented!()\n    }}\n")
+    (dest / "src" / "spec.rs").write_text(
+        "#![allow(dead_code, unused_variables, unused_imports)]\n" + "".join(stubs)
+    )
+    # A plan file may start with `//!` module docs. Those are not legal after
+    # `pub mod spec`, so the type-check crate keeps them as ordinary comments.
+    checked = "\n".join(
+        ("//" + line[3:] if line.startswith("//!") else line)
+        for line in plan_src.splitlines()
+    )
+    (dest / "src" / "lib.rs").write_text("pub mod spec;\n" + checked + "\n")
+    lib = djinn_lib()
+    if lib is None:
+        raise ShellError("the djinn crate is not installed; set RAVE_DJINN_LIB")
+    (dest / "Cargo.toml").write_text(
+        '[package]\nname = "rave_djinn_plan"\nversion = "0.1.0"\nedition = "2021"\n\n'
+        f'[dependencies]\ndjinn = {{ path = "{lib}" }}\nvstd = "{VSTD_PIN}"\n'
+    )
+
+
+def _dummy_child(sig: dict) -> str:
+    return f"{sig['rust']} {{\n    loop {{}}\n}}\n"
+
+
+def verus_block_body(src: str) -> str:
+    """The items inside a solution's `verus!` block, or the source itself."""
+    m = re.search(r"verus!\s*\{(.*)\}\s*(?://\s*verus!)?\s*$", src, re.S)
+    return m.group(1) if m else src
+
+
+def placeholder_child_stubs(spec_rs: str, children: list[str]) -> str:
+    """Turn Djinn's generated child stubs into contract-only placeholders.
+
+    The signature and `requires`/`ensures` stay exactly as Djinn emitted them
+    from the interface. Only the body, which called an unimplemented child,
+    is replaced. The contributor never writes these stubs.
+    """
+    text = spec_rs
+    for name in children:
+        call = re.search(
+            rf"pub fn {re.escape(name)}\b[\s\S]*?\{{\s*crate::solution::{re.escape(name)}\([^)]*\)\s*;?\s*\}}",
+            text,
+        )
+        if not call:
+            raise ShellError(f"Djinn did not emit a contract stub for `{name}`")
+        block = call.group(0)
+        rewritten = re.sub(
+            rf"crate::solution::{re.escape(name)}\([^)]*\)\s*;?",
+            "unimplemented!()",
+            block,
+            count=1,
+        )
+        rewritten = rewritten.replace(
+            f"pub fn {name}",
+            f"#[verifier::external_body]\npub fn {name}",
+            1,
+        )
+        text = text.replace(block, rewritten, 1)
+        if f"crate::solution::{name}" in text:
+            raise ShellError(f"child stub `{name}` still calls a solution")
+    return text
+
+
+def verus_modular_plan(tree: Path, provides: str, requires: list[str], plan_src: str,
+                       timeout: float) -> tuple[bool, str]:
+    """Check the plan against the children's contracts, before they are filled.
+
+    Djinn emits contract stubs only for implemented functions and its verify
+    runs Verus with `--no-cheating`, which refuses `external_body`. The gate
+    therefore:
+    1. translates the parent and child interfaces with Djinn, so the contracts
+       are Djinn's lowering, not a reimplementation;
+    2. replaces each child stub body with a gate-written `external_body`
+       placeholder that keeps that contract;
+    3. audits the contributor plan for the same escapes Djinn bans;
+    4. runs the pinned Verus on the plan against those contracts.
+
+    `--no-cheating` stays off only because the gate's own placeholders use
+    `external_body`. Contributor files are refused if they contain that token
+    or any other escape. The parent is still not solved until a later
+    composition re-runs `cargo djinn verify --backend verus` with
+    `--no-cheating` on the assembled crate.
+    """
+    hit = audit_verus_text(plan_src)
+    if hit:
+        return False, f"plan audit refused `{hit}`"
+    binary = verus_bin()
+    if binary is None or not verus_release_ok(binary):
+        return False, "pinned Verus is not installed"
+    cmd = djinn_cmd()
+    if cmd is None:
+        return False, "cargo-djinn is not installed"
+    work = Path(tempfile.mkdtemp(prefix="rave-verus-plan-"))
+    try:
+        (work / "src").mkdir()
+        (work / "djinn" / "verus" / "solution").mkdir(parents=True)
+        lib = djinn_lib()
+        if lib is None:
+            return False, "the djinn crate is not installed"
+        (work / "Cargo.toml").write_text(
+            '[package]\nname = "rave_verus_plan"\nversion = "0.1.0"\nedition = "2021"\n\n'
+            f'[dependencies]\ndjinn = {{ path = "{lib}" }}\nvstd = "{VSTD_PIN}"\n\n'
+            '[package.metadata.djinn]\nspec = "src/spec.rs"\nnamespace = "RavePlan"\n'
+            f'backend = "verus"\nverus = "{binary}"\n'
+        )
+        (work / "src" / "lib.rs").write_text("pub mod spec;\ndjinn::solution!();\n")
+        (work / "src" / "spec.rs").write_text(merged_spec(tree, provides, requires))
+        dummies = [_dummy_child(find_sig(tree, iface)) for iface in requires]
+        # Djinn reads the implemented names from the solution. One `verus!`
+        # block, so the plan's functions are visible next to the dummies.
+        (work / "djinn" / "verus" / "solution" / "mod.rs").write_text(
+            "use vstd::prelude::*;\n\nverus! {\n\n"
+            + "\n".join(dummies)
+            + "\n"
+            + verus_block_body(plan_src)
+            + "\n} // verus!\n"
+        )
+        rc, log = run_bounded([*cmd, "translate", "--backend", "verus"], work, timeout,
+                              env={"DJINN_VERUS": binary})
+        if rc != 0:
+            return False, log if isinstance(log, str) else str(log)
+        mirror = work / "djinn" / "verus" / "src" / "spec.rs"
+        if not mirror.is_file():
+            return False, "translate did not write the Verus specification mirror"
+        children = [fn_name_of_iface(iface) for iface in requires]
+        mirror.write_text(placeholder_child_stubs(mirror.read_text(), children))
+        (work / "djinn" / "verus" / "solution" / "mod.rs").write_text(plan_src)
+        # Drop implementer proofs: this check is the plan against child contracts,
+        # not the unambiguity obligations of interfaces that are not being filled.
+        proofs = work / "djinn" / "verus" / "src" / "proofs.rs"
+        if proofs.is_file():
+            proofs.write_text(
+                "#![allow(unused_imports)]\nuse vstd::prelude::*;\nverus! {\n} // verus!\n"
+            )
+        # obligations.rs calls crate::proofs::*; keep the crate verifying the
+        # implementation stubs only by not requiring those proof calls.
+        # If obligations still call missing proofs, fall back to a direct check
+        # of the parent stub by running Verus on the verification crate after
+        # emptying obligations that call proofs.
+        obl = work / "djinn" / "verus" / "src" / "obligations.rs"
+        if obl.is_file():
+            obl.write_text(
+                "#![allow(unused_imports)]\nuse vstd::prelude::*;\nverus! {\n} // verus!\n"
+            )
+        vdir = work / "djinn" / "verus"
+        rc, log = run_bounded(
+            [binary, "--crate-type=lib", "src/lib.rs", "--edition=2021",
+             "--crate-name", "rave_verus_plan", "--multiple-errors", "4",
+             "--triggers-mode", "silent"],
+            vdir, timeout,
+        )
+        text = log if isinstance(log, str) else log.decode(errors="replace")
+        ok = rc == 0 and "0 errors" in text
+        return ok, text
+    except ShellError as e:
+        return False, str(e)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def observe_pr(tree: Path, pr: int, changes: list[dict], cfg: dict, timeout: float) -> dict:
@@ -408,12 +746,21 @@ def observe_pr(tree: Path, pr: int, changes: list[dict], cfg: dict, timeout: flo
     }
     ignore_reports(tree / "Contrib" / f"P{pr}")
 
+    backend = proof_backend(cfg)
     if kind == "plan":
         work = Path(tempfile.mkdtemp(prefix="rave-djinn-plan-"))
         try:
-            write_plan_crate(tree, work, provides, requires, plan_source(tree, pr))
-            ok, _ = cargo_check(work, timeout)
-            obs["check_ok"] = ok
+            src = plan_source(tree, pr)
+            if backend == "verus":
+                write_verus_plan_crate(tree, work, provides, requires, src)
+                ok, _ = cargo_check(work, timeout)
+                if ok:
+                    ok, _ = verus_modular_plan(tree, provides, requires, src, timeout)
+                obs["check_ok"] = ok
+            else:
+                write_plan_crate(tree, work, provides, requires, src)
+                ok, _ = cargo_check(work, timeout)
+                obs["check_ok"] = ok
         except ShellError:
             obs["check_ok"] = False
         finally:
@@ -423,10 +770,14 @@ def observe_pr(tree: Path, pr: int, changes: list[dict], cfg: dict, timeout: flo
     elif kind == "fill":
         try:
             crate = fill_crate_dir(tree, pr)
+            if backend == "verus":
+                hit = audit_verus_tree(tree / "Contrib" / f"P{pr}")
+                if hit:
+                    raise ShellError(f"Verus audit refused {hit}")
             if not specs_match(spec_text(tree, provides), crate_spec(crate)):
                 obs["verify_ok"] = False
             else:
-                ok, _ = run_verify(crate, proof_backend(cfg), timeout)
+                ok, _ = run_verify(crate, backend, timeout)
                 obs["verify_ok"] = ok
         except ShellError:
             obs["verify_ok"] = False
@@ -444,11 +795,22 @@ def observe_pr(tree: Path, pr: int, changes: list[dict], cfg: dict, timeout: flo
                 fill_claim = read_claim(tree, fid)
                 if not fill_claim or fill_claim.get("kind") != "fill" or fill_claim.get("provides") != iface:
                     raise ShellError(f"P{fid} is not a merged fill of {iface}")
-            assemble(tree, work, provides, plan_pr, fills, pr)
+            if backend == "verus":
+                hit = audit_verus_tree(tree / "Contrib" / f"P{pr}")
+                if hit:
+                    raise ShellError(f"Verus audit refused {hit}")
+                plan_hit = audit_verus_text(plan_source(tree, plan_pr))
+                if plan_hit:
+                    raise ShellError(f"Verus audit refused plan `{plan_hit}`")
+                for fid in fills.values():
+                    fill_hit = audit_verus_tree(tree / "Contrib" / f"P{fid}")
+                    if fill_hit:
+                        raise ShellError(f"Verus audit refused fill {fill_hit}")
+            assemble(tree, work, provides, plan_pr, fills, pr, backend, requires)
             if djinn_cmd() is None:
                 obs["verify_ok"] = False
             else:
-                ok, _ = run_verify(work, proof_backend(cfg), timeout)
+                ok, _ = run_verify(work, backend, timeout)
                 obs["verify_ok"] = ok
         except (ShellError, ValueError):
             obs["verify_ok"] = False

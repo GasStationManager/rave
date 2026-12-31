@@ -1675,8 +1675,11 @@ For Verus the natural form is: an interface is a trait with specified methods
 over those traits, and a fill is an implementation. Verus callers already see
 only a callee's contract, so the barrier holds without parametricity for
 executable functions. The escape inventory (`assume`, `external_body`,
-`admit`) has to be computed from the source and held to a whitelist. This is
-a sketch; nothing was run.
+`admit`) has to be computed from the source and held to a whitelist. The
+Djinn backend's Verus path is in [DJINN.md](DJINN.md): the gate checks a
+plan against child contracts using placeholders it generates from Djinn's
+lowering, and the parent is solved only after the assembled crate is
+re-verified.
 
 A first backend for Rust components specified in
 [rust-djinn](https://github.com/shenniger/rust-djinn) is described in

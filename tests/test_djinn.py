@@ -258,6 +258,148 @@ class DoubleEndToEnd(unittest.TestCase):
             self.assertTrue(linked["ok"], linked)
 
 
+def verus_ready() -> bool:
+    binary = djinn.verus_bin()
+    return bool(binary and djinn.verus_release_ok(binary) and djinn.djinn_cmd())
+
+
+class VerusAudit(unittest.TestCase):
+    def test_escape_tokens_are_refused(self):
+        for token in ("assume", "admit", "external_body", "assume_specification"):
+            self.assertEqual(djinn.audit_verus_text(f"fn f() {{ {token}(false); }}"), token)
+        self.assertIsNone(djinn.audit_verus_text("fn f<'static>() {}"))
+        self.assertIsNone(djinn.audit_verus_text(
+            (ROOT / "examples" / "djinn" / "double-verus" / "plan.rs").read_text()))
+
+
+class VerusEndToEnd(unittest.TestCase):
+    """Root, plan, verified child, and a solved root, on the Verus backend."""
+
+    def test_plan_fill_and_composition_solve_the_root(self):
+        example = ROOT / "examples" / "djinn" / "double-verus"
+        if not verus_ready():
+            self.skipTest("the pinned Verus release is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            src.mkdir()
+            (src / "rave.toml").write_text((example / "rave.toml").read_text())
+            (src / "Spec").mkdir()
+            (src / "Spec" / "double.rs").write_text((example / "Spec" / "double.rs").read_text())
+            hub, bot = make_project(Path(tmp) / "hosted", source=src)
+
+            plan_pr = bot.open_pr("alice")
+            plan = bot.submit(plan_pr, offer(hub, hub.rev("refs/heads/main"), {
+                f"Iface/P{plan_pr}/add.rs": (example / "add.rs").read_text(),
+                f"Contrib/P{plan_pr}/claim.toml": (
+                    f'kind = "plan"\nprovides = "Spec.double"\n'
+                    f'requires = ["Iface.P{plan_pr}.add"]\n'
+                ),
+                f"Contrib/P{plan_pr}/plan.rs": (example / "plan.rs").read_text(),
+            }))
+            self.assertEqual(plan["decision"], "accept", plan)
+            s = bot.status()
+            self.assertEqual(s["solved_roots"], [])
+            self.assertIn(f"Iface.P{plan_pr}.add", s["open"])
+
+            wrong_plan = bot.open_pr("mallory")
+            bad_plan = bot.submit(wrong_plan, offer(hub, hub.rev("refs/heads/main"), {
+                f"Contrib/P{wrong_plan}/claim.toml": (
+                    'kind = "plan"\nprovides = "Spec.double"\n'
+                    f'requires = ["Iface.P{plan_pr}.add"]\n'
+                ),
+                f"Contrib/P{wrong_plan}/plan.rs": (example / "plan.rs").read_text().replace(
+                    "crate::spec::add(x, x)", "crate::spec::add(x, 1)"),
+            }))
+            self.assertEqual(bad_plan["decision"], "refuse", bad_plan)
+
+            fill_pr = bot.open_pr("bob")
+            fill_files = tree_files(example / "fills" / "add", f"Contrib/P{fill_pr}")
+            fill_files[f"Contrib/P{fill_pr}/claim.toml"] = (
+                f'kind = "fill"\nprovides = "Iface.P{plan_pr}.add"\nrequires = []\n'
+            )
+            fill_files[f"Contrib/P{fill_pr}/djinn/verus/report.toml"] = "[run]\npass = true\n"
+            # A contributor-chosen verifier must not be trusted.
+            cargo = fill_files[f"Contrib/P{fill_pr}/Cargo.toml"]
+            fill_files[f"Contrib/P{fill_pr}/Cargo.toml"] = cargo.replace(
+                'backend = "verus"', 'backend = "verus"\nverus = "/bin/true"')
+            fill = bot.submit(fill_pr, offer(hub, hub.rev("refs/heads/main"), fill_files))
+            self.assertEqual(fill["decision"], "accept", fill)
+            s = bot.status()
+            self.assertEqual(s["solved_roots"], [])
+            self.assertIn(plan_pr, s["composition_pending"])
+
+            bad_fill_pr = bot.open_pr("mallory")
+            bad_files = tree_files(example / "fills" / "add", f"Contrib/P{bad_fill_pr}")
+            bad_files[f"Contrib/P{bad_fill_pr}/claim.toml"] = (
+                f'kind = "fill"\nprovides = "Iface.P{plan_pr}.add"\nrequires = []\n'
+            )
+            sol = f"Contrib/P{bad_fill_pr}/djinn/verus/solution/mod.rs"
+            bad_files[sol] = bad_files[sol].replace("    a + b\n", "    a\n")
+            bad_cargo = f"Contrib/P{bad_fill_pr}/Cargo.toml"
+            bad_files[bad_cargo] = bad_files[bad_cargo].replace(
+                'backend = "verus"', 'backend = "verus"\nverus = "/bin/true"')
+            bad_files[f"Contrib/P{bad_fill_pr}/djinn/verus/report.toml"] = "[run]\npass = true\n"
+            refused_fill = bot.submit(bad_fill_pr, offer(hub, hub.rev("refs/heads/main"), bad_files))
+            self.assertEqual(refused_fill["decision"], "refuse", refused_fill)
+
+            cheat_pr = bot.open_pr("mallory")
+            cheat = tree_files(example / "fills" / "add", f"Contrib/P{cheat_pr}")
+            cheat[f"Contrib/P{cheat_pr}/claim.toml"] = (
+                f'kind = "fill"\nprovides = "Iface.P{plan_pr}.add"\nrequires = []\n'
+            )
+            cheat_sol = f"Contrib/P{cheat_pr}/djinn/verus/solution/mod.rs"
+            cheat[cheat_sol] = cheat[cheat_sol].replace(
+                "    a + b\n",
+                "    assume(false);\n    a + b\n",
+            )
+            refused_cheat = bot.submit(cheat_pr, offer(hub, hub.rev("refs/heads/main"), cheat))
+            self.assertEqual(refused_cheat["decision"], "refuse", refused_cheat)
+
+            stub_pr = bot.open_pr("mallory")
+            stub = tree_files(example / "fills" / "add", f"Contrib/P{stub_pr}")
+            stub[f"Contrib/P{stub_pr}/claim.toml"] = (
+                f'kind = "fill"\nprovides = "Iface.P{plan_pr}.add"\nrequires = []\n'
+            )
+            stub_sol = f"Contrib/P{stub_pr}/djinn/verus/solution/mod.rs"
+            stub[stub_sol] = stub[stub_sol].replace(
+                "pub fn add",
+                "#[verifier::external_body]\npub fn add",
+            )
+            refused_stub = bot.submit(stub_pr, offer(hub, hub.rev("refs/heads/main"), stub))
+            self.assertEqual(refused_stub["decision"], "refuse", refused_stub)
+
+            bad_comp = bot.open_pr("mallory")
+            refused = bot.submit(bad_comp, offer(hub, hub.rev("refs/heads/main"), {
+                f"Contrib/P{bad_comp}/claim.toml": (
+                    f'kind = "composition"\nprovides = "Spec.double"\n'
+                    f'requires = ["Iface.P{plan_pr}.add"]\n'
+                    f'plan = {plan_pr}\n'
+                    f'[fills]\n"Iface.P{plan_pr}.add" = {fill_pr}\n'
+                ),
+                f"Contrib/P{bad_comp}/djinn/verus/report.toml": "[run]\npass = true\n",
+                f"Contrib/P{bad_comp}/djinn/verus/src/proofs.rs":
+                    "verus! { proof fn x() { admit(); } }\n",
+            }))
+            self.assertEqual(refused["decision"], "refuse", refused)
+
+            comp_pr = bot.open_pr("carol")
+            comp = bot.submit(comp_pr, offer(hub, hub.rev("refs/heads/main"), {
+                f"Contrib/P{comp_pr}/claim.toml": (
+                    f'kind = "composition"\nprovides = "Spec.double"\n'
+                    f'requires = ["Iface.P{plan_pr}.add"]\n'
+                    f'plan = {plan_pr}\n'
+                    f'[fills]\n"Iface.P{plan_pr}.add" = {fill_pr}\n'
+                ),
+                f"Contrib/P{comp_pr}/djinn/verus/report.toml": "[run]\npass = true\n",
+            }))
+            self.assertEqual(comp["decision"], "accept", comp)
+            s = bot.status()
+            self.assertEqual(s["solved_roots"], ["Spec.double"])
+            self.assertEqual(s.get("composition_pending"), [])
+            linked = bot.link("Spec.double")
+            self.assertTrue(linked["ok"], linked)
+
+
 class ClampVerify(unittest.TestCase):
     """Re-run Djinn's verifier on its own clamp example, when the tools exist."""
 

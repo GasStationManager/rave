@@ -13,13 +13,14 @@ barrier still apply to every project whose `backend` is `lean`.
 |---|---|---|
 | interface | a closed Lean type | a Djinn declaration: Rust signature plus Djinn spec, in `Spec/<Name>.rs` or `Iface/P<n>/<Name>.rs` |
 | fill | a closed term of that type | a Djinn crate: Rust implementation and proofs |
-| plan | a parametric term, checked before children exist | Rust that calls the children; early check is `cargo check` against stubs |
+| plan | a parametric term, checked before children exist | Rust that calls the children |
 | composition | the plan *is* the composition proof | a later contribution that re-verifies the assembled crate |
 
 Interfaces are immutable once merged. A different specification is a
 different interface. The gate lowers nothing by trusting a contributor:
-for a fill or a composition it deletes any shipped `djinn/report.toml` and
-re-runs `cargo djinn verify` (or `cargo djinn verify --backend verus`).
+for a fill or a composition it deletes any shipped `djinn/report.toml` (and
+`djinn/verus/report.toml`) and re-runs `cargo djinn verify` (or
+`cargo djinn verify --backend verus`).
 
 ## Encoding
 
@@ -48,7 +49,7 @@ functions. A parametric Lean plan over Aeneas models can be written by
 hand (the distinct-sum experiment did), but this backend does not yet
 emit that lift automatically.
 
-For now a plan is accepted after cheap early checks:
+On the Lean proof backend a plan is accepted after cheap early checks:
 
 1. the claim names interfaces that exist;
 2. the gate writes stub children with those signatures and body
@@ -121,18 +122,57 @@ definitions.
 ## Verus
 
 With `proof_backend = "verus"`, fills and compositions are checked with
-`cargo djinn verify --backend verus`. Verus is modular: a caller uses
-only `requires`/`ensures`. Djinn's Verus backend generates
-contract-carrying stubs only for implemented functions and forbids
-`external_body`. For a plan's early check this backend still uses
-unsigned stubs and `cargo check`. Trusted placeholder stubs that carry
-the children's contracts, or the trait encoding sketched in DESIGN.md
-§10, are not generated yet.
+`cargo djinn verify --backend verus`. That command regenerates Djinn's
+trusted files, audits the implementer's sources, and runs the pinned
+Verus with `--no-cheating`. A contributor `verus =` path in `Cargo.toml`
+is replaced by the gate's binary. The crate must pin
+`vstd = "=0.0.0-2026-10-25-0158"`.
 
-A Verus `PASS` trusts Verus, Z3, `vstd`, and Verus's erasure of ghost
-code. It does not go through Lean's kernel. Djinn's own audit still
-refuses `assume`, `admit`, `external_body` and the other escapes listed
-in Djinn's VERUS.md. This repository did not run a Verus verification.
+Verus is modular: a caller uses only `requires`/`ensures`. Djinn's own
+verify emits a contract stub only for a function that already has an
+implementation, and `--no-cheating` refuses `external_body`. The gate
+therefore does the early plan check itself:
+
+1. audit the plan for the same escape tokens Djinn bans (`assume`,
+   `admit`, `external_body`, `assume_specification`, and the rest of
+   Djinn's Verus audit list);
+2. `cargo check` the plan against unimplemented child signatures;
+3. ask Djinn to translate the parent interface together with the child
+   interfaces, so the contracts are Djinn's lowering;
+4. keep each child stub's signature and contract, and replace only the
+   body with a gate-written `external_body` placeholder;
+5. run the pinned Verus on the plan against those placeholders.
+
+The contributor never supplies the placeholders. The plan calls children
+as `crate::spec::<child>(...)`, which is how a Djinn Verus solution calls
+another specification function. A plan that type-checks but does not
+establish the parent's contract is refused.
+
+This early check runs Verus without `--no-cheating`, because the
+placeholders are `external_body`. That is sound only together with the
+audit: contributor files that contain `external_body` or any other escape
+are refused before Verus runs. The placeholders are not part of the
+merged artifact.
+
+The trait encoding in DESIGN.md §10 also verified on the `double`/`add`
+example, with `--no-cheating` left on: a trait method carried `add`'s
+contract and a generic `double` used only that contract. The gate does
+not use that encoding, because the assembled solution has to call the
+concrete child, and rewriting a contributor plan into trait calls would
+be a second trusted translator.
+
+The combining proof is still deferred. A modular plan check shows that
+*this* plan meets the parent contract if each child meets its contract.
+It does not solve the parent. After the children are filled, a
+composition contribution re-runs Djinn's Verus verify on the assembled
+crate, with `--no-cheating`. The assembled specification is the parent
+interface plus the child interfaces, so each child is checked again
+against its own declaration. Replacing a fill still needs a new
+composition proof.
+
+A Verus `PASS` trusts Verus, Z3, `vstd`, Djinn's lowering, and, for the
+early plan check, the gate's placeholder stubs. It does not go through
+Lean's kernel.
 
 ## Version pinning
 
@@ -141,6 +181,15 @@ in Djinn's VERUS.md. This repository did not run a Verus verification.
 | Rave's own Lean | v4.36.0 (`lean-toolchain` of this repository) |
 | Djinn examples / this prebuilt bundle | Lean v4.35.0, Aeneas 16f463e6, Charon nightly-2026-09-17 |
 | Owner's earlier Aeneas experiment | official Aeneas nightly-2026.12.29-f06cd91, Lean v4.38.0-rc2 |
+| Verus | official release `0.2026.10.26.d17fbd0`, x86-linux zip sha256 `361674d05f0c1b2c9c3f4d5bc56a8fb2ab9241ed0cceca27780668c292bb4940` |
+| `vstd` | `=0.0.0-2026-10-25-0158`, the pin rust-djinn records for that Verus release |
+| Rust for that Verus | `1.99.1-x86_64-unknown-linux-gnu` |
+
+Install Verus from
+<https://github.com/verus-lang/verus/releases/tag/release/0.2026.10.26.d17fbd0>,
+check the zip hash, unpack it, and set `RAVE_VERUS` or `DJINN_VERUS` to
+the `verus` binary. The first run needs the Rust toolchain above; leave
+it installed. The gate refuses any other Verus version string.
 
 A Djinn project pins the proof stack it verifies with: the Aeneas bundle
 (or Verus release), the Lean in that bundle's `lean-toolchain`, and the
@@ -152,9 +201,17 @@ the project's pin moves with it, by a maintainer change.
 
 See the pull request for the exact commands. In short: Rave's core
 builds; the distinct-sum plan type-checks against stubs; a fake
-`report.toml` does not accept a fill or a composition; the `double`
+`report.toml` does not accept a fill or a composition; the Lean `double`
 example goes through plan, a verified fill of `add`, and a composition
 proof that solves the root; `cargo djinn verify` on Djinn's clamp
-example passed after the verifier was re-run. Verus was not run.
-Full proofs of the distinct-sum children were not completed in this
-change.
+example passed after the verifier was re-run. The Verus `double` example
+goes through the same gate: the plan is checked against `add`'s
+contract, a wrong plan is refused, a wrong fill and a fill that uses
+`assume` or `external_body` are refused, and the composition solves the
+root. `cd tests && python3 -m unittest discover -s .` ran 113 tests:
+110 passed, 2 skipped, and 3 failed. The 3 failures are
+`test_answered.ActionGate`, and the same 3 fail on the previous commit
+of this branch with `origin has no refs/heads/main`. They are not from
+the Verus change. Full proofs of the distinct-sum children were not
+completed. Distinct-sum was not re-run on Verus. The trait encoding was
+checked by hand on `double`/`add`, not through the gate.
