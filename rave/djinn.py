@@ -608,7 +608,8 @@ def placeholder_child_stubs(spec_rs: str, children: list[str]) -> str:
             1,
         )
         text = text.replace(block, rewritten, 1)
-        if f"crate::solution::{name}" in text:
+        # `incr` is a prefix of `incr_all`: look for the call, not the substring.
+        if f"crate::solution::{name}(" in text:
             raise ShellError(f"child stub `{name}` still calls a solution")
     return text
 

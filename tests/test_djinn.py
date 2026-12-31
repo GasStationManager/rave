@@ -400,6 +400,304 @@ class VerusEndToEnd(unittest.TestCase):
             self.assertTrue(linked["ok"], linked)
 
 
+def lean_djinn_ready() -> bool:
+    return djinn.djinn_cmd() is not None and djinn.djinn_lib() is not None and bool(os.environ.get("DJINN_AENEAS"))
+
+
+def project_from(example: Path, spec_name: str, tmp: str):
+    src = Path(tmp) / "src"
+    src.mkdir()
+    (src / "rave.toml").write_text((example / "rave.toml").read_text())
+    (src / "Spec").mkdir()
+    (src / "Spec" / spec_name).write_text((example / "Spec" / spec_name).read_text())
+    return make_project(Path(tmp) / "hosted", source=src)
+
+
+class PlaceholderRewrite(unittest.TestCase):
+    def test_child_name_that_is_a_prefix_is_rewritten(self):
+        spec = """
+pub fn incr(c: &mut u32)
+    requires
+        crate::relations::incr_pre(*old(c)),
+{
+    crate::solution::incr(c);
+}
+
+pub fn incr_all(v: &mut Vec<u32>)
+    requires
+        crate::relations::incr_all_pre(old(v)@),
+{
+    crate::solution::incr_all(v);
+}
+"""
+        out = djinn.placeholder_child_stubs(spec, ["incr", "incr_all"])
+        self.assertIn("#[verifier::external_body]\npub fn incr(", out)
+        self.assertIn("#[verifier::external_body]\npub fn incr_all(", out)
+        self.assertNotIn("crate::solution::incr(", out)
+        self.assertNotIn("crate::solution::incr_all(", out)
+
+
+class MutLeanEndToEnd(unittest.TestCase):
+    """`&mut` through the Lean gate: Aeneas backward functions."""
+
+    def test_plan_fill_and_composition_solve_the_root(self):
+        example = ROOT / "examples" / "djinn" / "incr-twice"
+        if not lean_djinn_ready():
+            self.skipTest("cargo-djinn or Aeneas is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            hub, bot = project_from(example, "incr_twice.rs", tmp)
+            plan_pr = bot.open_pr("alice")
+            plan = bot.submit(plan_pr, offer(hub, hub.rev("refs/heads/main"), {
+                f"Iface/P{plan_pr}/incr.rs": (example / "incr.rs").read_text(),
+                f"Contrib/P{plan_pr}/claim.toml": (
+                    f'kind = "plan"\nprovides = "Spec.incr_twice"\n'
+                    f'requires = ["Iface.P{plan_pr}.incr"]\n'
+                ),
+                f"Contrib/P{plan_pr}/plan.rs": (example / "plan.rs").read_text(),
+            }))
+            self.assertEqual(plan["decision"], "accept", plan)
+            self.assertEqual(bot.status()["solved_roots"], [])
+
+            bad_fill = bot.open_pr("mallory")
+            bad_files = tree_files(example / "fills" / "incr", f"Contrib/P{bad_fill}")
+            bad_files[f"Contrib/P{bad_fill}/claim.toml"] = (
+                f'kind = "fill"\nprovides = "Iface.P{plan_pr}.incr"\nrequires = []\n'
+            )
+            sol = f"Contrib/P{bad_fill}/djinn/solution/mod.rs"
+            bad_files[sol] = bad_files[sol].replace("*c = *c + 1;", "*c = *c;")
+            bad_files[f"Contrib/P{bad_fill}/djinn/report.toml"] = "[run]\npass = true\n"
+            refused = bot.submit(bad_fill, offer(hub, hub.rev("refs/heads/main"), bad_files))
+            self.assertEqual(refused["decision"], "refuse", refused)
+
+            fill_pr = bot.open_pr("bob")
+            fill_files = tree_files(example / "fills" / "incr", f"Contrib/P{fill_pr}")
+            fill_files[f"Contrib/P{fill_pr}/claim.toml"] = (
+                f'kind = "fill"\nprovides = "Iface.P{plan_pr}.incr"\nrequires = []\n'
+            )
+            fill = bot.submit(fill_pr, offer(hub, hub.rev("refs/heads/main"), fill_files))
+            self.assertEqual(fill["decision"], "accept", fill)
+
+            wrong_plan = bot.open_pr("mallory")
+            wrong = bot.submit(wrong_plan, offer(hub, hub.rev("refs/heads/main"), {
+                f"Contrib/P{wrong_plan}/claim.toml": (
+                    f'kind = "plan"\nprovides = "Spec.incr_twice"\n'
+                    f'requires = ["Iface.P{plan_pr}.incr"]\n'
+                ),
+                f"Contrib/P{wrong_plan}/plan.rs": (
+                    "pub fn incr_twice(c: &mut u32) {\n    incr(c);\n}\n"
+                ),
+            }))
+            # Lean's early check is types and borrows, so a one-increment plan merges.
+            self.assertEqual(wrong["decision"], "accept", wrong)
+            bad_comp = bot.open_pr("mallory")
+            bad_comp_files = tree_files(example / "composition", f"Contrib/P{bad_comp}")
+            bad_comp_files[f"Contrib/P{bad_comp}/claim.toml"] = (
+                f'kind = "composition"\nprovides = "Spec.incr_twice"\n'
+                f'requires = ["Iface.P{plan_pr}.incr"]\n'
+                f'plan = {wrong_plan}\n'
+                f'[fills]\n"Iface.P{plan_pr}.incr" = {fill_pr}\n'
+            )
+            refused_comp = bot.submit(bad_comp, offer(hub, hub.rev("refs/heads/main"), bad_comp_files))
+            self.assertEqual(refused_comp["decision"], "refuse", refused_comp)
+
+            comp_pr = bot.open_pr("carol")
+            comp_files = tree_files(example / "composition", f"Contrib/P{comp_pr}")
+            comp_files[f"Contrib/P{comp_pr}/claim.toml"] = (
+                f'kind = "composition"\nprovides = "Spec.incr_twice"\n'
+                f'requires = ["Iface.P{plan_pr}.incr"]\n'
+                f'plan = {plan_pr}\n'
+                f'[fills]\n"Iface.P{plan_pr}.incr" = {fill_pr}\n'
+            )
+            comp = bot.submit(comp_pr, offer(hub, hub.rev("refs/heads/main"), comp_files))
+            self.assertEqual(comp["decision"], "accept", comp)
+            self.assertEqual(bot.status()["solved_roots"], ["Spec.incr_twice"])
+
+
+class MutVerusEndToEnd(unittest.TestCase):
+    """`&mut Vec` through the Verus gate: placeholder contracts and old/final."""
+
+    def test_plan_fill_and_composition_solve_the_root(self):
+        example = ROOT / "examples" / "djinn" / "incr-all-verus"
+        if not verus_ready():
+            self.skipTest("the pinned Verus release is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            hub, bot = project_from(example, "incr_all.rs", tmp)
+            plan_pr = bot.open_pr("alice")
+            plan = bot.submit(plan_pr, offer(hub, hub.rev("refs/heads/main"), {
+                f"Iface/P{plan_pr}/incr.rs": (example / "incr.rs").read_text(),
+                f"Contrib/P{plan_pr}/claim.toml": (
+                    f'kind = "plan"\nprovides = "Spec.incr_all"\n'
+                    f'requires = ["Iface.P{plan_pr}.incr"]\n'
+                ),
+                f"Contrib/P{plan_pr}/plan.rs": (example / "plan.rs").read_text(),
+            }))
+            self.assertEqual(plan["decision"], "accept", plan)
+            self.assertEqual(bot.status()["solved_roots"], [])
+
+            for label, mutation in (
+                ("unchanged", lambda s: s.replace(
+                    "        crate::spec::incr(elem);\n"
+                    "        assert(v@ =~= before.update(i as int, (before[i as int] + 1) as u32));\n",
+                    "        let _ = elem;\n")),
+                ("twice", lambda s: s.replace(
+                    "        crate::spec::incr(elem);\n",
+                    "        crate::spec::incr(elem);\n"
+                    "        let elem2 = &mut v[i];\n"
+                    "        crate::spec::incr(elem2);\n")),
+            ):
+                bad = bot.open_pr("mallory")
+                refused = bot.submit(bad, offer(hub, hub.rev("refs/heads/main"), {
+                    f"Contrib/P{bad}/claim.toml": (
+                        f'kind = "plan"\nprovides = "Spec.incr_all"\n'
+                        f'requires = ["Iface.P{plan_pr}.incr"]\n'
+                    ),
+                    f"Contrib/P{bad}/plan.rs": mutation((example / "plan.rs").read_text()),
+                }))
+                self.assertEqual(refused["decision"], "refuse", (label, refused))
+
+            bad_fill = bot.open_pr("mallory")
+            bad_files = tree_files(example / "fills" / "incr", f"Contrib/P{bad_fill}")
+            bad_files[f"Contrib/P{bad_fill}/claim.toml"] = (
+                f'kind = "fill"\nprovides = "Iface.P{plan_pr}.incr"\nrequires = []\n'
+            )
+            sol = f"Contrib/P{bad_fill}/djinn/verus/solution/mod.rs"
+            bad_files[sol] = bad_files[sol].replace("*c = *c + 1;", "*c = *c;")
+            refused_fill = bot.submit(bad_fill, offer(hub, hub.rev("refs/heads/main"), bad_files))
+            self.assertEqual(refused_fill["decision"], "refuse", refused_fill)
+
+            fill_pr = bot.open_pr("bob")
+            fill_files = tree_files(example / "fills" / "incr", f"Contrib/P{fill_pr}")
+            fill_files[f"Contrib/P{fill_pr}/claim.toml"] = (
+                f'kind = "fill"\nprovides = "Iface.P{plan_pr}.incr"\nrequires = []\n'
+            )
+            fill = bot.submit(fill_pr, offer(hub, hub.rev("refs/heads/main"), fill_files))
+            self.assertEqual(fill["decision"], "accept", fill)
+
+            comp_pr = bot.open_pr("carol")
+            comp_files = tree_files(example / "composition", f"Contrib/P{comp_pr}")
+            comp_files[f"Contrib/P{comp_pr}/claim.toml"] = (
+                f'kind = "composition"\nprovides = "Spec.incr_all"\n'
+                f'requires = ["Iface.P{plan_pr}.incr"]\n'
+                f'plan = {plan_pr}\n'
+                f'[fills]\n"Iface.P{plan_pr}.incr" = {fill_pr}\n'
+            )
+            comp = bot.submit(comp_pr, offer(hub, hub.rev("refs/heads/main"), comp_files))
+            self.assertEqual(comp["decision"], "accept", comp)
+            self.assertEqual(bot.status()["solved_roots"], ["Spec.incr_all"])
+
+
+class DistinctSumEndToEnd(unittest.TestCase):
+    """Slice input: dedup, sum, and the composition that solves the root."""
+
+    def test_plan_fills_and_composition_solve_the_root(self):
+        example = ROOT / "examples" / "djinn" / "distinct-sum"
+        if not lean_djinn_ready():
+            self.skipTest("cargo-djinn or Aeneas is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            hub, bot = project_from(example, "distinct_sum.rs", tmp)
+            plan_pr = bot.open_pr("alice")
+            plan = bot.submit(plan_pr, offer(hub, hub.rev("refs/heads/main"), {
+                f"Iface/P{plan_pr}/dedup.rs": (example / "dedup.rs").read_text(),
+                f"Iface/P{plan_pr}/sum.rs": (example / "sum.rs").read_text(),
+                f"Contrib/P{plan_pr}/claim.toml": (
+                    f'kind = "plan"\nprovides = "Spec.distinct_sum"\n'
+                    f'requires = ["Iface.P{plan_pr}.dedup", "Iface.P{plan_pr}.sum"]\n'
+                ),
+                f"Contrib/P{plan_pr}/plan.rs": (example / "plan.rs").read_text(),
+            }))
+            self.assertEqual(plan["decision"], "accept", plan)
+
+            bad = bot.open_pr("mallory")
+            bad_files = tree_files(example / "fills" / "dedup", f"Contrib/P{bad}")
+            bad_files[f"Contrib/P{bad}/claim.toml"] = (
+                f'kind = "fill"\nprovides = "Iface.P{plan_pr}.dedup"\nrequires = []\n'
+            )
+            sol = f"Contrib/P{bad}/djinn/solution/mod.rs"
+            bad_files[sol] = "pub fn dedup(v: &[u32]) -> Vec<u32> {\n    let _ = v;\n    Vec::new()\n}\n"
+            refused = bot.submit(bad, offer(hub, hub.rev("refs/heads/main"), bad_files))
+            self.assertEqual(refused["decision"], "refuse", refused)
+
+            fills = {}
+            for child in ("dedup", "sum"):
+                fill_pr = bot.open_pr("bob")
+                files = tree_files(example / "fills" / child, f"Contrib/P{fill_pr}")
+                files[f"Contrib/P{fill_pr}/claim.toml"] = (
+                    f'kind = "fill"\nprovides = "Iface.P{plan_pr}.{child}"\nrequires = []\n'
+                )
+                result = bot.submit(fill_pr, offer(hub, hub.rev("refs/heads/main"), files))
+                self.assertEqual(result["decision"], "accept", result)
+                fills[child] = fill_pr
+            self.assertEqual(bot.status()["solved_roots"], [])
+            self.assertIn(plan_pr, bot.status()["composition_pending"])
+
+            comp_pr = bot.open_pr("carol")
+            comp_files = tree_files(example / "composition", f"Contrib/P{comp_pr}")
+            comp_files[f"Contrib/P{comp_pr}/claim.toml"] = (
+                f'kind = "composition"\nprovides = "Spec.distinct_sum"\n'
+                f'requires = ["Iface.P{plan_pr}.dedup", "Iface.P{plan_pr}.sum"]\n'
+                f'plan = {plan_pr}\n'
+                f'[fills]\n'
+                f'"Iface.P{plan_pr}.dedup" = {fills["dedup"]}\n'
+                f'"Iface.P{plan_pr}.sum" = {fills["sum"]}\n'
+            )
+            comp = bot.submit(comp_pr, offer(hub, hub.rev("refs/heads/main"), comp_files))
+            self.assertEqual(comp["decision"], "accept", comp)
+            self.assertEqual(bot.status()["solved_roots"], ["Spec.distinct_sum"])
+
+
+class UserTypeFill(unittest.TestCase):
+    """A struct argument and an enum argument, as root fills."""
+
+    def _fill_root(self, example: Path, spec_name: str, iface: str, fill_name: str, backend: str):
+        if backend == "verus":
+            if not verus_ready():
+                self.skipTest("the pinned Verus release is not installed")
+        elif not lean_djinn_ready():
+            self.skipTest("cargo-djinn or Aeneas is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            hub, bot = project_from(example, spec_name, tmp)
+            fill_pr = bot.open_pr("bob")
+            files = tree_files(example / "fills" / fill_name, f"Contrib/P{fill_pr}")
+            files[f"Contrib/P{fill_pr}/claim.toml"] = (
+                f'kind = "fill"\nprovides = "{iface}"\nrequires = []\n'
+            )
+            result = bot.submit(fill_pr, offer(hub, hub.rev("refs/heads/main"), files))
+            self.assertEqual(result["decision"], "accept", result)
+            self.assertEqual(bot.status()["solved_roots"], [iface])
+
+    def test_swap_pair_lean(self):
+        self._fill_root(ROOT / "examples" / "djinn" / "swap-pair", "swap_pair.rs",
+                        "Spec.swap_pair", "swap_pair", "lean")
+
+    def test_swap_pair_verus(self):
+        self._fill_root(ROOT / "examples" / "djinn" / "swap-pair-verus", "swap_pair.rs",
+                        "Spec.swap_pair", "swap_pair", "verus")
+
+    def test_flip_lean(self):
+        self._fill_root(ROOT / "examples" / "djinn" / "flip-flag", "flip.rs",
+                        "Spec.flip", "flip", "lean")
+
+    def test_flip_verus(self):
+        self._fill_root(ROOT / "examples" / "djinn" / "flip-flag-verus", "flip.rs",
+                        "Spec.flip", "flip", "verus")
+
+    def test_swap_that_does_not_swap_is_refused(self):
+        example = ROOT / "examples" / "djinn" / "swap-pair"
+        if not lean_djinn_ready():
+            self.skipTest("cargo-djinn or Aeneas is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            hub, bot = project_from(example, "swap_pair.rs", tmp)
+            fill_pr = bot.open_pr("mallory")
+            files = tree_files(example / "fills" / "swap_pair", f"Contrib/P{fill_pr}")
+            files[f"Contrib/P{fill_pr}/claim.toml"] = (
+                'kind = "fill"\nprovides = "Spec.swap_pair"\nrequires = []\n'
+            )
+            sol = f"Contrib/P{fill_pr}/djinn/solution/mod.rs"
+            files[sol] = "pub fn swap_pair(p: &mut crate::spec::Pair) {\n    let _ = p;\n}\n"
+            result = bot.submit(fill_pr, offer(hub, hub.rev("refs/heads/main"), files))
+            self.assertEqual(result["decision"], "refuse", result)
+
+
 class ClampVerify(unittest.TestCase):
     """Re-run Djinn's verifier on its own clamp example, when the tools exist."""
 

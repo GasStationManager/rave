@@ -148,6 +148,53 @@ as `crate::spec::<child>(...)`, which is how a Djinn Verus solution calls
 another specification function. A plan that type-checks but does not
 establish the parent's contract is refused.
 
+The leftover check after rewriting a child looks for `crate::solution::<child>(`.
+A bare substring match is wrong when one child name is a prefix of another:
+`incr` is a prefix of `incr_all`, and the parent stub still calls
+`crate::solution::incr_all`.
+
+## Mutable references, slices, and user types
+
+Djinn accepts `&mut` parameters. A specification talks about the entry
+value with `old(...)` and, on Verus, about the final value with
+`final(...)`.
+
+On the Lean proof backend, Aeneas lowers `&mut T` to a backward function
+that takes the entry value and returns the final value. The example
+`examples/djinn/incr-twice` fills `incr(c: &mut u32)` and composes
+`incr_twice` by calling that child twice. The composition proof uses the
+value returned by the first call as the argument of the second. A fill
+that leaves the counter unchanged is refused. A plan that increments only
+once still type-checks, because the Lean early check does not see the
+child contract; the composition of that plan is refused when Djinn
+re-verifies the assembled crate.
+
+On the Verus proof backend, the example `examples/djinn/incr-all-verus`
+increments every element of a `&mut Vec<u32>` by calling `incr` on each
+element. The early plan check keeps Djinn's lowered `&mut` contract on
+the placeholder. A plan that leaves an element unchanged, and a plan that
+increments an element twice, are refused. The composition re-checks
+`old`/`final` on the assembled crate. The uniqueness obligation for the
+vector result needs `assert(o1 =~= o2)` in the composition proofs.
+
+Slices and `Vec` inputs work on the Lean backend. `examples/djinn/distinct-sum`
+now has verified fills of `dedup` and `sum` and a composition proof that
+solves `Spec.distinct_sum`. The dedup result is the unique first-occurrence
+list. A fill that returns an empty vector is refused.
+
+The same distinct-sum specification does not lower on Verus. Djinn's
+Verus translator rejects `nodup(&t);` because `nodup` is a predicate used
+as a statement (`nodup` must have exactly one output to be used as a
+value). That is a Djinn Verus limitation, not a gate refusal. The Lean
+backend accepts the original specification.
+
+User-defined structs and enums with named fields and no generics are
+accepted by Djinn on both backends. `swap_pair(&mut Pair)` and
+`flip(&mut Flag)` verify as root fills on Lean and on Verus. The specs
+compare fields, or match on the enum, so Verus does not need a
+`Structural` impl. A Lean fill that leaves the pair unchanged is refused.
+Generic structs, tuple structs, and enums with payloads were not tried.
+
 This early check runs Verus without `--no-cheating`, because the
 placeholders are `external_body`. That is sound only together with the
 audit: contributor files that contain `external_body` or any other escape
@@ -199,19 +246,26 @@ the project's pin moves with it, by a maintainer change.
 
 ## What was run
 
-See the pull request for the exact commands. In short: Rave's core
-builds; the distinct-sum plan type-checks against stubs; a fake
-`report.toml` does not accept a fill or a composition; the Lean `double`
-example goes through plan, a verified fill of `add`, and a composition
-proof that solves the root; `cargo djinn verify` on Djinn's clamp
-example passed after the verifier was re-run. The Verus `double` example
-goes through the same gate: the plan is checked against `add`'s
-contract, a wrong plan is refused, a wrong fill and a fill that uses
-`assume` or `external_body` are refused, and the composition solves the
-root. `cd tests && python3 -m unittest discover -s .` ran 113 tests:
-110 passed, 2 skipped, and 3 failed. The 3 failures are
-`test_answered.ActionGate`, and the same 3 fail on the previous commit
-of this branch with `origin has no refs/heads/main`. They are not from
-the Verus change. Full proofs of the distinct-sum children were not
-completed. Distinct-sum was not re-run on Verus. The trait encoding was
-checked by hand on `double`/`add`, not through the gate.
+`python3 -m unittest test_djinn -v` from `tests/` ran 25 tests, all
+passed. `cd tests && python3 -m unittest discover -s .` ran 122 tests:
+117 passed, 2 skipped, and 3 failed. The 3 failures are
+`test_answered.ActionGate`, with `origin has no refs/heads/main`.
+The Djinn module includes the earlier `double` examples and:
+
+- Lean `incr-twice`: plan, a verified `&mut` fill, a fill that leaves the
+  counter unchanged (refused), a one-increment plan whose composition is
+  refused, and a composition that solves the root.
+- Verus `incr-all-verus`: the plan is checked against `incr`'s `&mut`
+  contract, a plan that leaves an element unchanged is refused, a plan
+  that increments twice is refused, a fill that leaves the counter
+  unchanged is refused, and the composition solves the root.
+- Lean `distinct-sum`: plan, verified `dedup` and `sum` fills, an empty
+  `dedup` fill refused, and a composition that solves the root.
+- Root fills of `swap_pair` and `flip` on both backends, and a Lean
+  `swap_pair` fill that does not swap, refused.
+- The placeholder rewrite of `incr` beside `incr_all`.
+
+The original distinct-sum specification was not lowered on Verus: Djinn
+rejects `nodup(&t);`. Generic user types were not tried. The trait
+encoding was checked by hand on `double`/`add`, not through the gate.
+

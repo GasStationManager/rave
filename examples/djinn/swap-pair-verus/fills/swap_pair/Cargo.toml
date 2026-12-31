@@ -1,0 +1,13 @@
+[package]
+name = "raveswappair"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+djinn = { path = "DJINN_LIB" }
+vstd = "=0.0.0-2026-10-25-0158"
+
+[package.metadata.djinn]
+spec = "src/spec.rs"
+namespace = "RaveSwapPair"
+backend = "verus"

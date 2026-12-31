@@ -1,0 +1,6 @@
+backend = "djinn"
+proof_backend = "lean"
+roots = ["Spec.incr_twice"]
+
+[gate]
+defer_composition = true
