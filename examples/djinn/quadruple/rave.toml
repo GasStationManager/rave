@@ -1,0 +1,6 @@
+backend = "djinn"
+proof_backend = "lean"
+roots = ["Spec.quadruple"]
+
+[gate]
+defer_composition = true

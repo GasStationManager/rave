@@ -135,7 +135,7 @@ def isOpen (f : Facts) (i : Iface) : Bool :=
 refuted, and it does not require what it provides. One that does can be
 applied only once that is solved some other way. -/
 def live (f : Facts) (c : Contribution) : Bool :=
-  !dead f c && !c.requires.contains c.provides
+  c.composition != .retired && !dead f c && !c.requires.contains c.provides
 
 /-- If an interface is needed and open, everything a live plan for it
 requires is needed. -/

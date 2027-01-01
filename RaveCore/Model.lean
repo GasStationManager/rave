@@ -24,10 +24,12 @@ def bottom : Iface := "False"
 child exists. `pending` is the Djinn path for now: a plan may merge after
 cheap early checks, and the proof that the children compose is a later
 obligation on the assembled crate. A pending contribution does not solve
-what it provides. -/
+what it provides. `retired` is a Djinn plan that a later contribution
+withdrew: it no longer keeps its children on the work list. -/
 inductive Composition where
   | proved
   | pending
+  | retired
   deriving Repr, BEq, DecidableEq, Inhabited
 
 structure Contribution where

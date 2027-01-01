@@ -61,11 +61,27 @@ On the Lean proof backend a plan is accepted after cheap early checks:
 
 The accepted plan has `composition = pending`. Status lists it under
 `composition_pending` once every child is solved. The parent stays open.
-A later **composition** contribution names the plan and one fill per
-child, and ships the proofs of the assembled crate. The gate writes that
-crate from the parent specification, the named fills' solutions and the
-plan, then re-runs verification. A fill's `src/spec.rs` must be the
-interface text. Only that proved contribution can solve the parent.
+A later **composition** contribution names the plan and one solution per
+child, and ships the proofs of the assembled crate. A child solution may
+be a fill or a composition of that child. The gate writes the crate from
+the parent specification, those solutions and the plan, then re-runs
+verification. The gate writes `src/spec.rs` from the interface. Only that
+proved contribution can solve the parent.
+
+`examples/djinn/quadruple/` is two levels: `quadruple` calls `double`,
+and `double` calls `add`. The parent composition names the `double`
+composition.
+
+The composition's manifest records the plan and the child solutions it
+was verified with as `imports`. Excising one of those removes the
+composition. The link binds each child to the solution that composition
+named, not to the lowest-numbered solution of that interface.
+
+On the Lean proof backend a plan merges after a type-check. A later
+contribution with `kind = "retire"` and `retires = <plan>` withdraws that
+plan. The retired plan no longer keeps its children on the work list, and
+it still does not solve its parent. Refutations stay refused. The Verus
+plan check refuses a plan that does not meet the parent contract.
 
 Trust implication: the composition proof is about *this* combination of
 fills, not about every fill of the children's interfaces. Replacing a
@@ -85,8 +101,25 @@ observes. A Lean project's gate still refuses `Contrib/P<n>/claim.toml`
 and every other non-Lean path.
 
 Fill and composition: verification is re-run. A `report.toml` that says
-`pass = true` is ignored. If `cargo-djinn` is missing, the observation
-`verify_ok` is false and the contribution is refused.
+`pass = true` is ignored.
+
+The gate writes the crate manifest. It sets the `djinn` path, `spec =
+"src/spec.rs"`, and, on Verus, the pinned `vstd` and the gate's Verus
+binary. The only key it copies from the contribution is `namespace`, and
+only when that value is a plain identifier. A vendored `djinn`, another
+`spec` file, a `vstd` path, or a contributor `verus`, `charon`, or
+`aeneas` path is not used. `build.rs`, `.cargo/`, and any dependency other than `djinn` and `vstd`
+are refused. A new `Iface/` file is lowered with `cargo djinn translate`
+before it is accepted.
+
+`cargo check` and `cargo djinn verify` run under bubblewrap: no network,
+the crate writable, the tools and the pre-fetched Cargo and Lake caches
+read-only. The gate does not edit `~/.gitconfig`. It gives the child a
+temporary home whose git config has no remote rewrites.
+
+If `cargo-djinn`, Verus, or bubblewrap is missing, or a check times out,
+the bot records `gate_error` and does not record a refusal. The same
+commit is judged again once the gate can run.
 
 `partial_fixpoint` (Aeneas's encoding of some recursive functions) is
 allowed on this backend when Djinn's `impl_correct` obligation is proved:
@@ -124,9 +157,9 @@ definitions.
 With `proof_backend = "verus"`, fills and compositions are checked with
 `cargo djinn verify --backend verus`. That command regenerates Djinn's
 trusted files, audits the implementer's sources, and runs the pinned
-Verus with `--no-cheating`. A contributor `verus =` path in `Cargo.toml`
-is replaced by the gate's binary. The crate must pin
-`vstd = "=0.0.0-2026-10-25-0158"`.
+Verus with `--no-cheating`. The gate writes `vstd =
+"=0.0.0-2026-10-25-0158"` and its own Verus binary into the manifest. A
+path the contribution shipped is not used.
 
 Verus is modular: a caller uses only `requires`/`ensures`. Djinn's own
 verify emits a contract stub only for a function that already has an
@@ -238,6 +271,23 @@ check the zip hash, unpack it, and set `RAVE_VERUS` or `DJINN_VERUS` to
 the `verus` binary. The first run needs the Rust toolchain above; leave
 it installed. The gate refuses any other Verus version string.
 
+The `djinn` crate comes from `RAVE_DJINN_LIB` or `DJINN_LIB`, or from the
+directory of the installed `cargo-djinn`. The gate does not fall back to
+a path under `/tmp`.
+
+The gate checks these versions by equality, not by substring:
+
+| tool | default pin |
+|---|---|
+| djinn crate | `0.1.0` |
+| Lean for Djinn | `4.35.0` |
+| Aeneas | `16f463e6` |
+| Verus | `0.2026.10.26.d17fbd0` |
+
+A project may override a pin in `[djinn]` of `rave.toml` (`djinn`,
+`lean`, `aeneas`, `verus`). The gate ledger entry records the versions
+that judged the contribution, and the sha256 of the `cargo-djinn` binary.
+
 A Djinn project pins the proof stack it verifies with: the Aeneas bundle
 (or Verus release), the Lean in that bundle's `lean-toolchain`, and the
 Rust nightly Charon needs. Rave's gate for Lean projects stays on 4.36.0.
@@ -246,11 +296,13 @@ the project's pin moves with it, by a maintainer change.
 
 ## What was run
 
-`python3 -m unittest test_djinn -v` from `tests/` ran 25 tests, all
-passed. `cd tests && python3 -m unittest discover -s .` ran 122 tests:
-117 passed, 2 skipped, and 3 failed. The 3 failures are
+`cd tests && python3 -m unittest discover -s .` ran 130 tests: 125
+passed, 2 skipped, and 3 failed. The 3 failures are
 `test_answered.ActionGate`, with `origin has no refs/heads/main`.
-The Djinn module includes the earlier `double` examples and:
+The 2 skips are `test_deps.NoSandbox` (`bwrap` is installed) and
+`test_mathlib` (`RAVE_MATHLIB_PACKAGES` is unset). The Djinn module
+ran 33 tests, all passed, with `cargo-djinn`, Aeneas, and Verus
+installed. Those 33 include the earlier `double` examples and:
 
 - Lean `incr-twice`: plan, a verified `&mut` fill, a fill that leaves the
   counter unchanged (refused), a one-increment plan whose composition is
@@ -264,8 +316,21 @@ The Djinn module includes the earlier `double` examples and:
 - Root fills of `swap_pair` and `flip` on both backends, and a Lean
   `swap_pair` fill that does not swap, refused.
 - The placeholder rewrite of `incr` beside `incr_all`.
+- Gate-written manifests: another `spec` file, a vendored `djinn`, a
+  single-quoted `verus`, and a `vstd` path dependency are overridden.
+- A `build.rs` that writes outside the crate is refused, and the file
+  does not appear. A confined command cannot write a host path outside
+  the crate.
+- Two-level `quadruple`: a `double` composition is the child solution of
+  the parent composition, and the root is solved.
+- Linking `Spec.double` binds the fill the composition named. Excising
+  that fill removes the composition and un-solves the root.
+- A missing `cargo-djinn` is recorded as `gate_error`, not as a refusal.
+- A pending plan can be retired, and its children leave the work list.
+- The `aeneas` profile is applied when contributions are read back.
 
 The original distinct-sum specification was not lowered on Verus: Djinn
 rejects `nodup(&t);`. Generic user types were not tried. The trait
 encoding was checked by hand on `double`/`add`, not through the gate.
+`Spec/` roots are not translated: a pull request cannot change `Spec/`.
 

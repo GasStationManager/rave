@@ -81,11 +81,13 @@ def compositionOf (j : Json) : Except String Composition := do
   match ← fieldD j "composition" "proved" with
   | "proved" => pure .proved
   | "pending" => pure .pending
+  | "retired" => pure .retired
   | other => throw s!"unknown composition {other}"
 
 def compositionJson : Composition → Json
   | .proved => "proved"
   | .pending => "pending"
+  | .retired => "retired"
 
 instance : FromJson Contribution where
   fromJson? j := return {
@@ -122,7 +124,8 @@ instance : FromJson Djinn.Observation where
     claimOk := ← field j "claim_ok", kind := ← field j "kind",
     provides := ← field j "provides", requires := ← fieldD j "requires" [],
     ifaceOk := ← fieldD j "iface_ok" true, checkOk := ← fieldD j "check_ok" false,
-    verifyOk := ← fieldD j "verify_ok" false, reportIgnored := ← fieldD j "report_ignored" false }
+    verifyOk := ← fieldD j "verify_ok" false, reportIgnored := ← fieldD j "report_ignored" false,
+    imports := ← fieldD j "imports" [], retires := ← fieldD j "retires" 0 }
 
 instance : FromJson Djinn.GateInput where
   fromJson? j := return {

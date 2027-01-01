@@ -80,13 +80,14 @@ def parseTarget (path : String) : Option Target :=
 
 /-- The kind of a Djinn contribution, as the claim names it. -/
 inductive ClaimKind where
-  | fill | plan | composition
+  | fill | plan | composition | retire
   deriving Repr, BEq, DecidableEq
 
 def ClaimKind.parse : String → Option ClaimKind
   | "fill" => some .fill
   | "plan" => some .plan
   | "composition" => some .composition
+  | "retire" => some .retire
   | _ => none
 
 /-- What the shell observed about one Djinn pull request, after the cheap
@@ -108,6 +109,11 @@ structure Observation where
   /-- The shell refused to treat `report.toml` as evidence. Always true
   when the shell followed the protocol. -/
   reportIgnored : Bool
+  /-- A composition names the plan and the fills it was verified with.
+  Excising one of those removes the composition too. -/
+  imports : List Nat := []
+  /-- A retirement names the pending plan it withdraws. -/
+  retires : Nat := 0
   deriving Repr, BEq
 
 structure GateInput where
@@ -156,9 +162,10 @@ def newIfaceIds (ts : List Target) : List Iface :=
 
 def decideClaim (inp : GateInput) (obs : Observation) (newIfaces : List Iface) :
     Except Refusal Contribution := do
-  if !obs.claimOk then throw ⟨.termShape, "claim.toml is missing or unreadable"⟩
-  if !obs.reportIgnored then throw ⟨.axioms, "the gate does not take report.toml as evidence"⟩
-  let some kind := ClaimKind.parse obs.kind | throw ⟨.termShape, s!"unknown kind {obs.kind}"⟩
+  if !obs.claimOk then throw ⟨.badClaim, "claim.toml is missing or unreadable"⟩
+  if !obs.reportIgnored then throw ⟨.untrustedReport, "the gate does not take report.toml as evidence"⟩
+  if !obs.ifaceOk then throw ⟨.ifaceShape, "an interface file is not a Djinn declaration"⟩
+  let some kind := ClaimKind.parse obs.kind | throw ⟨.badClaim, s!"unknown kind {obs.kind}"⟩
   let known := known inp newIfaces
   if !known.contains obs.provides then throw ⟨.unknownInterface, obs.provides⟩
   if obs.requires.contains bottom then throw ⟨.requiresBottom, ""⟩
@@ -166,20 +173,25 @@ def decideClaim (inp : GateInput) (obs : Observation) (newIfaces : List Iface) :
     if !known.contains r then throw ⟨.unknownInterface, r⟩
   match kind with
   | .fill =>
-    if !obs.requires.isEmpty then throw ⟨.termShape, "a fill requires nothing"⟩
+    if !obs.requires.isEmpty then throw ⟨.badClaim, "a fill requires nothing"⟩
     if !obs.verifyOk then throw ⟨.buildFailed, "cargo djinn verify did not succeed"⟩
     return { id := inp.pr, provides := obs.provides, requires := [], imports := [],
              verified := false, composition := .proved }
   | .plan =>
-    if obs.requires.isEmpty then throw ⟨.termShape, "a plan requires at least one interface"⟩
+    if obs.requires.isEmpty then throw ⟨.badClaim, "a plan requires at least one interface"⟩
     if !obs.checkOk then throw ⟨.buildFailed, "the plan did not type-check against stubs of its children"⟩
     return { id := inp.pr, provides := obs.provides, requires := obs.requires, imports := [],
              verified := false, composition := .pending }
   | .composition =>
-    if obs.requires.isEmpty then throw ⟨.termShape, "a composition names the plan's children"⟩
+    if obs.requires.isEmpty then throw ⟨.badClaim, "a composition names the plan's children"⟩
     if !obs.verifyOk then throw ⟨.buildFailed, "the assembled crate did not verify"⟩
-    return { id := inp.pr, provides := obs.provides, requires := obs.requires, imports := [],
+    return { id := inp.pr, provides := obs.provides, requires := obs.requires, imports := obs.imports,
              verified := false, composition := .proved }
+  | .retire =>
+    if obs.retires == 0 then throw ⟨.badClaim, "a retirement names the plan it withdraws"⟩
+    if !obs.checkOk then throw ⟨.badClaim, "the named plan is not a pending plan"⟩
+    return { id := inp.pr, provides := obs.provides, requires := [], imports := [obs.retires],
+             verified := false, composition := .retired }
 
 def gate (inp : GateInput) : Decision :=
   match scope inp with
@@ -212,7 +224,7 @@ already verified at merge; status does not re-run the prover. -/
 def manifestsOf (roots : List Iface) (files : List String)
     (claims : List (Nat × Observation)) : List Contribution × List Refusal :=
   let known := addNew roots (ifacesOf files)
-  claims.foldl (init := ([], [])) fun (ok, bad) (id, obs) =>
+  let (ok, bad) := claims.foldl (init := ([], [])) fun (ok, bad) (id, obs) =>
     let inp : GateInput :=
       { pr := id, changes := [], baseFiles := files, roots, built := some true,
         observation := some obs }
@@ -222,6 +234,10 @@ def manifestsOf (roots : List Iface) (files : List String)
         (ok ++ [{ c with verified := files.contains s!"verified/P{id}.json" }], bad)
       else (ok, bad ++ [⟨.unknownInterface, s!"P{id}"⟩])
     | .error r => (ok, bad ++ [{ r with detail := s!"P{id}: {r.detail}" }])
+  let retired := (ok.filter (·.composition == .retired)).flatMap (·.imports)
+  let ok := ok.map fun c =>
+    if c.composition == .pending && retired.contains c.id then { c with composition := .retired } else c
+  (ok, bad)
 
 /-- Paths an excision of these pull requests removes on a Djinn project. -/
 def excisePaths (files : List String) (ids : List Nat) : List String :=

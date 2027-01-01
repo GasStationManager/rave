@@ -16,7 +16,11 @@ import tempfile
 import tomllib
 from pathlib import Path
 
-from .shell import ShellError, core, run_bounded
+from .shell import ShellError, TIMED_OUT, core, run_bounded, run_confined
+
+
+class ToolError(ShellError):
+    """The gate could not run a check. This is not a refusal of the contribution."""
 
 #: Djinn `pub fn name(...) -> r: Type` or `pub fn name(...)`.
 FN = re.compile(
@@ -45,6 +49,10 @@ AENEAS_AXIOMS = ["propext", "Classical.choice", "Quot.sound", "Djinn.Vocab.platf
 #: Official Verus release that matches rust-djinn's `vstd` pin.
 VERUS_RELEASE = "0.2026.10.26.d17fbd0"
 VSTD_PIN = "=0.0.0-2026-10-25-0158"
+#: Djinn's Lean, from the Aeneas bundle this backend was checked with.
+DJINN_LEAN = "4.35.0"
+AENEAS_VERSION = "16f463e6"
+DJINN_CRATE_VERSION = "0.1.0"
 VERUS_ZIP_SHA256 = "361674d05f0c1b2c9c3f4d5bc56a8fb2ab9241ed0cceca27780668c292bb4940"
 
 #: Same escape tokens Djinn's Verus audit refuses in implementer files.
@@ -233,11 +241,9 @@ def write_plan_crate(tree: Path, dest: Path, provides: str, requires: list[str],
 
 
 def cargo_check(crate: Path, timeout: float) -> tuple[bool, str]:
-    rc, log = run_bounded([cargo(), "check", "--offline", "--quiet"], crate, timeout)
-    if rc != 0:
-        # First check may need the index; retry without --offline if that was the issue.
-        rc, log = run_bounded([cargo(), "check", "--quiet"], crate, timeout)
-    return rc == 0, log if isinstance(log, str) else log.decode(errors="replace")
+    refuse_hooks(crate)
+    rc, log = run_tool([cargo(), "check", "--offline", "--quiet"], crate, timeout)
+    return rc == 0, log
 
 
 def plan_source(tree: Path, pr: int) -> str:
@@ -257,42 +263,121 @@ def fill_crate_dir(tree: Path, pr: int) -> Path:
 
 
 def djinn_lib() -> Path | None:
-    """The `djinn` crate the gate links fills against."""
+    """The `djinn` crate the gate links fills against.
+
+    The location comes from the environment, or from the installed
+    `cargo-djinn` binary. A path the gate was not told about is not used.
+    """
     for key in ("RAVE_DJINN_LIB", "DJINN_LIB"):
         env = os.environ.get(key)
         if env and (Path(env) / "Cargo.toml").is_file():
-            return Path(env)
-    cmd = shutil.which("cargo-djinn")
-    if cmd:
-        # A checkout install keeps the crate next to cargo-djinn's sources.
-        here = Path(cmd).resolve()
-        for cand in (here.parent.parent / "rust-djinn",
-                     Path("/tmp/src/rust-djinn/rust-djinn")):
-            if (cand / "Cargo.toml").is_file():
-                return cand
-    fallback = Path("/tmp/src/rust-djinn/rust-djinn")
-    return fallback if (fallback / "Cargo.toml").is_file() else None
+            return Path(env).resolve()
+    cmd = shutil.which("cargo-djinn") or os.environ.get("RAVE_DJINN")
+    if not cmd:
+        return None
+    here = Path(cmd).resolve()
+    for parent in here.parents:
+        manifest = parent / "Cargo.toml"
+        if not manifest.is_file():
+            continue
+        try:
+            name = tomllib.loads(manifest.read_text()).get("package", {}).get("name")
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+        if name == "djinn":
+            return parent
+    return None
 
 
-def prepare_crate(crate: Path) -> None:
-    """Point the crate at this machine's djinn library. Paths in a
-    contribution are not trusted as tool locations."""
+NS = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+
+
+def contributor_namespace(crate: Path, fallback: str) -> str:
+    """The one manifest key a contribution may choose: the proof namespace.
+
+    Every other key is written by the gate. A namespace that is not a plain
+    identifier is ignored.
+    """
     manifest = crate / "Cargo.toml"
     if not manifest.is_file():
-        raise ShellError(f"{crate} has no Cargo.toml")
+        return fallback
+    try:
+        data = tomllib.loads(manifest.read_text())
+    except (OSError, tomllib.TOMLDecodeError):
+        return fallback
+    ns = (((data.get("package") or {}).get("metadata") or {}).get("djinn") or {}).get("namespace")
+    if isinstance(ns, str) and NS.fullmatch(ns):
+        return ns
+    return fallback
+
+
+def refuse_hooks(crate: Path) -> None:
+    """Cargo runs `build.rs` and reads `.cargo/` even when the manifest is the gate's."""
+    if (crate / "build.rs").exists():
+        raise ShellError("a contribution may not ship build.rs")
+    if (crate / ".cargo").exists():
+        raise ShellError("a contribution may not ship .cargo/")
+
+
+def refuse_extra_dependencies(crate: Path) -> None:
+    """A contribution may name `djinn` and `vstd`. The gate writes both."""
+    manifest = crate / "Cargo.toml"
+    if not manifest.is_file():
+        return
+    try:
+        data = tomllib.loads(manifest.read_text())
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        raise ShellError(f"{manifest} is not valid TOML: {e}") from e
+    for section in ("dev-dependencies", "build-dependencies", "target"):
+        if data.get(section):
+            raise ShellError(f"a contribution may not ship [{section}]")
+    extra = sorted(set(data.get("dependencies") or {}) - {"djinn", "vstd"})
+    if extra:
+        raise ShellError("a contribution may not depend on " + ", ".join(extra))
+
+
+def write_gate_manifest(crate: Path, backend: str, namespace: str) -> None:
+    """Write the crate configuration. Contributor paths and tool names are not kept."""
     lib = djinn_lib()
     if lib is None:
-        raise ShellError("the djinn crate is not installed; set RAVE_DJINN_LIB")
-    text = manifest.read_text()
-    current = re.search(r'djinn\s*=\s*\{[^}]*path\s*=\s*"([^"]+)"', text)
-    if current:
-        resolved = (crate / current.group(1)).resolve()
-        if (resolved / "Cargo.toml").is_file():
-            return
-    text = re.sub(r'djinn\s*=\s*\{[^}]*\}', f'djinn = {{ path = "{lib}" }}', text, count=1)
-    if "djinn" not in text:
-        raise ShellError(f"{manifest} does not depend on djinn")
-    manifest.write_text(text)
+        raise ToolError("the djinn crate is not installed; set RAVE_DJINN_LIB")
+    if not NS.fullmatch(namespace):
+        raise ShellError(f"bad proof namespace {namespace}")
+    lines = [
+        "[package]",
+        'name = "rave_djinn"',
+        'version = "0.1.0"',
+        'edition = "2021"',
+        "",
+        "[dependencies]",
+        f'djinn = {{ path = "{lib}" }}',
+    ]
+    if backend == "verus":
+        lines.append(f'vstd = "{VSTD_PIN}"')
+    lines += ["", "[package.metadata.djinn]", 'spec = "src/spec.rs"', f'namespace = "{namespace}"']
+    if backend == "verus":
+        binary = verus_bin()
+        if binary is None:
+            raise ToolError("Verus is not installed; set RAVE_VERUS or DJINN_VERUS")
+        if not verus_release_ok(binary):
+            raise ToolError(f"Verus at {binary} is not release {VERUS_RELEASE}")
+        lines += ['backend = "verus"', f'verus = "{binary}"']
+    else:
+        lines += ["", "[package.metadata.charon]", 'preset = "aeneas"']
+        for key, env in (("charon", "DJINN_CHARON"), ("aeneas", "DJINN_AENEAS"),
+                         ("aeneas_lean", "DJINN_AENEAS_LEAN")):
+            value = os.environ.get(env)
+            if value:
+                lines.append(f'{key} = "{value}"')
+    (crate / "Cargo.toml").write_text("\n".join(lines) + "\n")
+
+
+def prepare_crate(crate: Path, backend: str, namespace: str | None = None) -> None:
+    """Refuse build hooks and replace the contributor manifest with the gate's."""
+    refuse_hooks(crate)
+    refuse_extra_dependencies(crate)
+    ns = namespace or contributor_namespace(crate, "RaveFill")
+    write_gate_manifest(crate, backend, ns)
 
 
 def verus_bin() -> str | None:
@@ -306,7 +391,6 @@ def verus_bin() -> str | None:
     if which:
         cands.append(which)
     cands.append(str(Path.home() / ".local" / f"verus-{VERUS_RELEASE}" / "verus"))
-    cands.append("/tmp/src/rust-djinn/tools/verus/verus")
     for cand in cands:
         if cand and Path(cand).is_file():
             return cand
@@ -316,31 +400,155 @@ def verus_bin() -> str | None:
 def verus_release_ok(binary: str) -> bool:
     rc, log = run_bounded([binary, "--version"], Path(binary).resolve().parent, 30)
     text = log if isinstance(log, str) else log.decode(errors="replace")
-    return rc == 0 and VERUS_RELEASE in text
+    versions = [line.split(":", 1)[1].strip() for line in text.splitlines() if line.strip().startswith("Version:")]
+    return rc == 0 and versions == [VERUS_RELEASE]
 
 
-def pin_verus(crate: Path) -> None:
-    """Force the crate to the gate's Verus binary and `vstd` pin."""
-    binary = verus_bin()
-    if binary is None:
-        raise ShellError("Verus is not installed; set RAVE_VERUS or DJINN_VERUS")
-    if not verus_release_ok(binary):
-        raise ShellError(f"Verus at {binary} is not release {VERUS_RELEASE}")
-    manifest = crate / "Cargo.toml"
-    text = manifest.read_text()
-    if VSTD_PIN not in text and "0.0.0-2026-10-25-0158" not in text:
-        raise ShellError(f"{manifest} must pin vstd = \"{VSTD_PIN}\"")
-    if re.search(r'(?m)^\s*verus\s*=', text):
-        text = re.sub(r'(?m)^\s*verus\s*=\s*"[^"]*"', f'verus = "{binary}"', text, count=1)
-    elif "[package.metadata.djinn]" in text:
-        text = text.replace("[package.metadata.djinn]",
-                            f'[package.metadata.djinn]\nverus = "{binary}"', 1)
-    else:
-        text += f'\n[package.metadata.djinn]\nbackend = "verus"\nverus = "{binary}"\n'
-    if "backend" not in text:
-        text = text.replace("[package.metadata.djinn]",
-                            '[package.metadata.djinn]\nbackend = "verus"', 1)
-    manifest.write_text(text)
+def _version_line(cmd: list[str]) -> str:
+    rc, log = run_bounded(cmd, Path("/"), 30)
+    text = log if isinstance(log, str) else log.decode(errors="replace")
+    if rc != 0:
+        raise ToolError(f"{' '.join(cmd)} failed: {text[-500:]}")
+    return text.strip()
+
+
+def tool_versions(backend: str, cfg: dict | None = None) -> dict:
+    """Exact versions of the tools that will judge a contribution.
+
+    A pin is an equality, not a substring. The project may override the
+    defaults in `[djinn]` of `rave.toml`.
+    """
+    pins = dict((cfg or {}).get("djinn") or {})
+    want_lean = str(pins.get("lean") or DJINN_LEAN)
+    want_aeneas = str(pins.get("aeneas") or AENEAS_VERSION)
+    want_djinn = str(pins.get("djinn") or DJINN_CRATE_VERSION)
+    want_verus = str(pins.get("verus") or VERUS_RELEASE)
+    lib = djinn_lib()
+    if lib is None:
+        raise ToolError("the djinn crate is not installed; set RAVE_DJINN_LIB")
+    try:
+        crate_ver = tomllib.loads((lib / "Cargo.toml").read_text()).get("package", {}).get("version")
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        raise ToolError(f"the djinn crate manifest cannot be read: {e}") from e
+    if crate_ver != want_djinn:
+        raise ToolError(f"djinn crate version {crate_ver} is not {want_djinn}")
+    cmd = djinn_cmd()
+    if cmd is None:
+        raise ToolError("cargo-djinn is not installed")
+    binary = shutil.which(cmd[0]) if cmd[0] != "cargo" else shutil.which("cargo-djinn")
+    digest = ""
+    if binary and Path(binary).is_file():
+        import hashlib
+        digest = hashlib.sha256(Path(binary).resolve().read_bytes()).hexdigest()
+    found = {"djinn": crate_ver, "cargo_djinn_sha256": digest}
+    if backend == "verus":
+        verus = verus_bin()
+        if verus is None:
+            raise ToolError("Verus is not installed; set RAVE_VERUS or DJINN_VERUS")
+        if want_verus != VERUS_RELEASE or not verus_release_ok(verus):
+            raise ToolError(f"Verus is not release {want_verus}")
+        found["verus"] = VERUS_RELEASE
+        return found
+    lean = Path.home() / ".elan" / "toolchains" / "leanprover--lean4---v4.35.0" / "bin" / "lean"
+    lean_bin = str(lean) if lean.is_file() else (shutil.which("lean") or "lean")
+    lean_text = _version_line([lean_bin, "--version"])
+    # `Lean (version 4.35.0, ...)`: the version token must be equal, not a prefix.
+    m = re.search(r"version ([0-9][^,)]*)", lean_text)
+    got_lean = m.group(1) if m else ""
+    if got_lean != want_lean:
+        raise ToolError(f"Lean {got_lean or lean_text} is not {want_lean}")
+    aeneas = os.environ.get("DJINN_AENEAS") or shutil.which("aeneas")
+    if not aeneas:
+        raise ToolError("Aeneas is not installed; set DJINN_AENEAS")
+    aeneas_text = _version_line([aeneas, "-version"])
+    got_aeneas = aeneas_text.split()[-1] if aeneas_text else ""
+    if got_aeneas != want_aeneas:
+        raise ToolError(f"Aeneas {got_aeneas or aeneas_text} is not {want_aeneas}")
+    found.update(lean=got_lean, aeneas=got_aeneas)
+    return found
+
+
+def _tool_reads() -> list[Path]:
+    """Directories a confined Djinn command may read. The crate itself is writable."""
+    found: list[Path] = []
+
+    def add(path: Path | str | None) -> None:
+        if not path:
+            return
+        p = Path(path)
+        if p.exists():
+            found.append(p.resolve() if p.is_dir() else p.resolve().parent)
+
+    add(djinn_lib())
+    add(os.environ.get("CARGO_HOME") or "/usr/local/cargo")
+    add(os.environ.get("RUSTUP_HOME") or "/usr/local/rustup")
+    add(Path.home() / ".cargo")
+    add(Path.home() / ".elan")
+    add(Path.home() / ".cache")
+    for key in ("DJINN_AENEAS", "DJINN_CHARON", "DJINN_AENEAS_LEAN", "RAVE_DJINN", "RAVE_VERUS", "DJINN_VERUS"):
+        add(os.environ.get(key))
+    add(shutil.which("cargo-djinn"))
+    add(shutil.which("cargo"))
+    add(verus_bin())
+    # The resolved binary may sit outside the directory `which` named.
+    for cmd in (shutil.which("cargo-djinn"), shutil.which("verus"), verus_bin()):
+        if cmd and Path(cmd).exists():
+            add(Path(cmd).resolve().parent)
+            # A checkout build keeps sources and the Aeneas bundle beside the binary.
+            add(Path(cmd).resolve().parent.parent)
+    kept = []
+    for d in found:
+        if d not in kept and d != Path("/"):
+            kept.append(d)
+    return kept
+
+
+def _clean_home() -> Path:
+    """A home directory whose git config has no remote rewrites.
+
+    Djinn's Lean sandbox reads `$HOME/.gitconfig`. The gate does not edit the
+    real one.
+    """
+    home = Path(tempfile.mkdtemp(prefix="rave-djinn-home-"))
+    (home / ".gitconfig").write_text("[user]\n\tname = rave-gate\n\temail = rave-gate@example.invalid\n")
+    return home
+
+
+def run_tool(cmd: list[str], cwd: Path, timeout: float, env: dict | None = None) -> tuple[int, str]:
+    """Run a Djinn or Cargo command confined: no network, crate writable, tools read-only."""
+    if shutil.which("bwrap") is None:
+        raise ToolError("bubblewrap is not installed; Djinn checks are not run unconfined")
+    home = _clean_home()
+    child = {
+        "HOME": str(home),
+        "GIT_CONFIG_GLOBAL": str(home / ".gitconfig"),
+        "CARGO_HOME": os.environ.get("CARGO_HOME") or str(Path.home() / ".cargo"),
+        "RUSTUP_HOME": os.environ.get("RUSTUP_HOME") or str(Path.home() / ".rustup"),
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        # The sandbox has no network. Crates must already be in the registry cache.
+        "CARGO_NET_OFFLINE": "true",
+        "XDG_CACHE_HOME": str(Path.home() / ".cache"),
+        # Mathlib's cache defaults to `$HOME/.cache/mathlib`, and HOME here is temporary.
+        "MATHLIB_CACHE_DIR": str(Path.home() / ".cache" / "mathlib"),
+    }
+    lake_pkgs = os.environ.get("DJINN_LAKE_PACKAGES") or str(Path.home() / ".cache" / "djinn" / "lake-packages")
+    if Path(lake_pkgs).exists():
+        child["DJINN_LAKE_PACKAGES"] = lake_pkgs
+    for key in ("DJINN_AENEAS", "DJINN_CHARON", "DJINN_AENEAS_LEAN"):
+        if os.environ.get(key):
+            child[key] = os.environ[key]
+    child["ELAN_HOME"] = os.environ.get("ELAN_HOME") or str(Path.home() / ".elan")
+    if env:
+        child.update(env)
+    try:
+        rc, log = run_confined(cmd, cwd, timeout, writable=[cwd, home],
+                               readable=_tool_reads(), env=child)
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+    if rc == TIMED_OUT:
+        raise ToolError(f"{' '.join(cmd)} timed out")
+    text = log if isinstance(log, str) else log.decode(errors="replace")
+    return rc, text
 
 
 def audit_verus_text(text: str) -> str | None:
@@ -402,19 +610,28 @@ def fill_solution(tree: Path, fid: int, backend: str = "lean") -> str:
     raise ShellError(f"fill P{fid} has no Rust solution")
 
 
-def _sandbox_gitconfig() -> Path | None:
-    """Djinn's Lean sandbox can read ~/.gitconfig and not rewrite package remotes.
-    A GitHub `insteadOf` rewrite makes sandboxed `lake` try to write `.git/config`
-    and fail. Return a temporary config without such rewrites, or None."""
-    home = Path.home() / ".gitconfig"
-    if not home.is_file():
-        return None
-    text = home.read_text()
-    if "insteadof" not in text.lower():
-        return None
-    tmp = Path(tempfile.mkdtemp(prefix="rave-gitconfig-")) / "gitconfig"
-    tmp.write_text("[user]\n\tname = rave-gate\n\temail = rave-gate@example.invalid\n")
-    return tmp
+def child_solution(tree: Path, cid: int, backend: str = "lean") -> str:
+    """The Rust that solves a child: a fill's solution, or a composition's assembled crate."""
+    claim = read_claim(tree, cid)
+    if claim and claim.get("kind") == "composition":
+        plan_pr = int(claim.get("plan", 0))
+        fills = {str(k): int(v) for k, v in (claim.get("fills") or {}).items()}
+        requires = [str(x) for x in claim.get("requires", [])]
+        work = Path(tempfile.mkdtemp(prefix="rave-djinn-child-"))
+        try:
+            assemble(tree, work, str(claim.get("provides", "")), plan_pr, fills, cid, backend, requires)
+            rel = Path("djinn") / ("verus" if backend == "verus" else "") / "solution" / "mod.rs"
+            if backend == "verus":
+                rel = Path("djinn") / "verus" / "solution" / "mod.rs"
+            else:
+                rel = Path("djinn") / "solution" / "mod.rs"
+            path = work / rel
+            if not path.is_file():
+                raise ShellError(f"composition P{cid} assembled no solution")
+            return path.read_text()
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+    return fill_solution(tree, cid, backend)
 
 
 def run_verify(crate: Path, backend: str, timeout: float) -> tuple[bool, str]:
@@ -422,37 +639,17 @@ def run_verify(crate: Path, backend: str, timeout: float) -> tuple[bool, str]:
     ignore_reports(crate)
     cmd = djinn_cmd()
     if cmd is None:
-        return False, "cargo-djinn is not installed; the gate cannot re-run verification"
-    try:
-        prepare_crate(crate)
-        if backend == "verus":
-            pin_verus(crate)
-    except ShellError as e:
-        return False, str(e)
+        raise ToolError("cargo-djinn is not installed; the gate cannot re-run verification")
+    prepare_crate(crate, backend)
     args = [*cmd, "verify"]
     env = None
     if backend == "verus":
         args += ["--backend", "verus"]
         binary = verus_bin()
-        env = {"DJINN_VERUS": binary or "", "RAVE_VERUS": binary or ""}
-    # Djinn's Lean sandbox may read ~/.gitconfig and nothing else of Git's
-    # configuration. An `insteadOf` rewrite makes sandboxed lake try to write
-    # a package remote and fail. Swap in a config without such rewrites for
-    # the length of this verify, then put the original back.
-    clean = _sandbox_gitconfig()
-    home_cfg = Path.home() / ".gitconfig"
-    saved = None
-    try:
-        if clean is not None:
-            saved = home_cfg.read_text()
-            home_cfg.write_text(clean.read_text())
-        rc, log = run_bounded(args, crate, timeout, env=env)
-    finally:
-        if saved is not None:
-            home_cfg.write_text(saved)
-        if clean is not None:
-            shutil.rmtree(clean.parent, ignore_errors=True)
-    text = log if isinstance(log, str) else log.decode(errors="replace")
+        if binary is None:
+            raise ToolError("Verus is not installed; set RAVE_VERUS or DJINN_VERUS")
+        env = {"DJINN_VERUS": binary, "RAVE_VERUS": binary}
+    rc, text = run_tool(args, crate, timeout, env=env)
     # `cargo djinn verify` exits 0 only on PASS. A leftover report is ignored.
     return rc == 0, text
 
@@ -485,7 +682,7 @@ def assemble(tree: Path, dest: Path, provides: str, plan_pr: int, fills: dict[st
     the composition contribution's proofs."""
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "src").mkdir(exist_ok=True)
-    parts = [fill_solution(tree, fid, backend) for fid in fills.values()]
+    parts = [child_solution(tree, fid, backend) for fid in fills.values()]
     parts.append(plan_source(tree, plan_pr))
     if backend == "verus":
         # One solution module: Djinn and rustc see every function in one `verus!`.
@@ -496,23 +693,14 @@ def assemble(tree: Path, dest: Path, provides: str, plan_pr: int, fills: dict[st
         ]
     (dest / "src" / "lib.rs").write_text("pub mod spec;\ndjinn::solution!();\n")
     src = tree / "Contrib" / f"P{composition_pr}"
-    cargo = src / "Cargo.toml"
-    ns = "".join(p.capitalize() for p in fn_name_of_iface(provides).split("_")) or "RaveLink"
+    fallback = "".join(p.capitalize() for p in fn_name_of_iface(provides).split("_")) or "RaveLink"
+    ns = contributor_namespace(src, fallback)
     if backend == "verus":
         (dest / "djinn" / "verus" / "solution").mkdir(parents=True, exist_ok=True)
         (dest / "djinn" / "verus" / "solution" / "mod.rs").write_text("\n\n".join(parts) + "\n")
         kids = requires if requires is not None else list(fills)
         (dest / "src" / "spec.rs").write_text(merged_spec(tree, provides, kids))
-        if cargo.is_file():
-            (dest / "Cargo.toml").write_text(cargo.read_text())
-        else:
-            binary = verus_bin() or "verus"
-            (dest / "Cargo.toml").write_text(
-                '[package]\nname = "rave_djinn_link"\nversion = "0.1.0"\nedition = "2021"\n\n'
-                f'[dependencies]\ndjinn = {{ path = "DJINN_LIB" }}\nvstd = "{VSTD_PIN}"\n\n'
-                '[package.metadata.djinn]\nspec = "src/spec.rs"\n'
-                f'namespace = "{ns}"\nbackend = "verus"\nverus = "{binary}"\n'
-            )
+        write_gate_manifest(dest, backend, ns)
         proofs = src / "djinn" / "verus" / "src" / "proofs.rs"
         if proofs.is_file():
             (dest / "djinn" / "verus" / "src").mkdir(parents=True, exist_ok=True)
@@ -524,15 +712,7 @@ def assemble(tree: Path, dest: Path, provides: str, plan_pr: int, fills: dict[st
     (dest / "djinn" / "solution").mkdir(parents=True, exist_ok=True)
     (dest / "djinn" / "solution" / "mod.rs").write_text("\n\n".join(parts) + "\n")
     (dest / "src" / "spec.rs").write_text(spec_text(tree, provides))
-    if cargo.is_file():
-        (dest / "Cargo.toml").write_text(cargo.read_text())
-    else:
-        (dest / "Cargo.toml").write_text(
-            '[package]\nname = "rave_djinn_link"\nversion = "0.1.0"\nedition = "2021"\n\n'
-            '[dependencies]\ndjinn = { path = "DJINN_LIB" }\n\n'
-            '[package.metadata.charon]\npreset = "aeneas"\n\n'
-            f'[package.metadata.djinn]\nspec = "src/spec.rs"\nnamespace = "{ns}"\n'
-        )
+    write_gate_manifest(dest, backend, ns)
     proofs = src / "djinn" / "proofs"
     if proofs.is_dir():
         shutil.copytree(proofs, dest / "djinn" / "proofs", dirs_exist_ok=True)
@@ -668,10 +848,10 @@ def verus_modular_plan(tree: Path, provides: str, requires: list[str], plan_src:
             + verus_block_body(plan_src)
             + "\n} // verus!\n"
         )
-        rc, log = run_bounded([*cmd, "translate", "--backend", "verus"], work, timeout,
-                              env={"DJINN_VERUS": binary})
+        rc, log = run_tool([*cmd, "translate", "--backend", "verus"], work, timeout,
+                           env={"DJINN_VERUS": binary})
         if rc != 0:
-            return False, log if isinstance(log, str) else str(log)
+            return False, log
         mirror = work / "djinn" / "verus" / "src" / "spec.rs"
         if not mirror.is_file():
             return False, "translate did not write the Verus specification mirror"
@@ -696,23 +876,53 @@ def verus_modular_plan(tree: Path, provides: str, requires: list[str], plan_src:
                 "#![allow(unused_imports)]\nuse vstd::prelude::*;\nverus! {\n} // verus!\n"
             )
         vdir = work / "djinn" / "verus"
-        rc, log = run_bounded(
+        rc, text = run_tool(
             [binary, "--crate-type=lib", "src/lib.rs", "--edition=2021",
              "--crate-name", "rave_verus_plan", "--multiple-errors", "4",
              "--triggers-mode", "silent"],
             vdir, timeout,
         )
-        text = log if isinstance(log, str) else log.decode(errors="replace")
         ok = rc == 0 and "0 errors" in text
         return ok, text
+    except ToolError:
+        raise
     except ShellError as e:
         return False, str(e)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
+def translate_interface(tree: Path, rel: str, backend: str, timeout: float) -> bool:
+    """Lower one interface with Djinn. A declaration that cannot be lowered is refused."""
+    cmd = djinn_cmd()
+    if cmd is None:
+        raise ToolError("cargo-djinn is not installed; the gate cannot translate an interface")
+    work = Path(tempfile.mkdtemp(prefix="rave-djinn-iface-"))
+    try:
+        (work / "src").mkdir()
+        text = (tree / rel).read_text()
+        (work / "src" / "spec.rs").write_text(text)
+        (work / "src" / "lib.rs").write_text("pub mod spec;\n")
+        ns = "RaveIface"
+        write_gate_manifest(work, backend, ns)
+        args = [*cmd, "translate"]
+        env = None
+        if backend == "verus":
+            args += ["--backend", "verus"]
+            binary = verus_bin()
+            if binary is None:
+                raise ToolError("Verus is not installed; set RAVE_VERUS or DJINN_VERUS")
+            env = {"DJINN_VERUS": binary, "RAVE_VERUS": binary}
+        rc, _ = run_tool(args, work, timeout, env=env)
+        return rc == 0
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def observe_pr(tree: Path, pr: int, changes: list[dict], cfg: dict, timeout: float) -> dict:
     """Run the checks this pull request needs and return an observation."""
+    backend = proof_backend(cfg)
+    tools = tool_versions(backend, cfg)
     paths = [c["path"] for c in changes]
     iface_files = [p for p in paths if p.startswith("Iface/") and p.endswith(".rs")]
     iface_ok = True
@@ -724,12 +934,15 @@ def observe_pr(tree: Path, pr: int, changes: list[dict], cfg: dict, timeout: flo
             iface_ok = False
         if "djinn!" not in text and not fns:
             iface_ok = False
+        elif not translate_interface(tree, p, backend, timeout):
+            iface_ok = False
 
     contrib = any(p.startswith(f"Contrib/P{pr}/") for p in paths)
     if not contrib:
         return {
             "claim_ok": True, "kind": "interface", "provides": "", "requires": [],
             "iface_ok": iface_ok, "check_ok": True, "verify_ok": True, "report_ignored": True,
+            "tools": tools,
         }
 
     claim = read_claim(tree, pr)
@@ -744,6 +957,7 @@ def observe_pr(tree: Path, pr: int, changes: list[dict], cfg: dict, timeout: flo
     obs = {
         "claim_ok": True, "kind": kind, "provides": provides, "requires": requires,
         "iface_ok": iface_ok, "check_ok": False, "verify_ok": False, "report_ignored": True,
+        "tools": tools,
     }
     ignore_reports(tree / "Contrib" / f"P{pr}")
 
@@ -762,6 +976,8 @@ def observe_pr(tree: Path, pr: int, changes: list[dict], cfg: dict, timeout: flo
                 write_plan_crate(tree, work, provides, requires, src)
                 ok, _ = cargo_check(work, timeout)
                 obs["check_ok"] = ok
+        except ToolError:
+            raise
         except ShellError:
             obs["check_ok"] = False
         finally:
@@ -771,15 +987,19 @@ def observe_pr(tree: Path, pr: int, changes: list[dict], cfg: dict, timeout: flo
     elif kind == "fill":
         try:
             crate = fill_crate_dir(tree, pr)
+            refuse_hooks(crate)
             if backend == "verus":
                 hit = audit_verus_tree(tree / "Contrib" / f"P{pr}")
                 if hit:
                     raise ShellError(f"Verus audit refused {hit}")
-            if not specs_match(spec_text(tree, provides), crate_spec(crate)):
-                obs["verify_ok"] = False
-            else:
-                ok, _ = run_verify(crate, backend, timeout)
-                obs["verify_ok"] = ok
+            # The specification the prover sees is the interface, not a file
+            # the contribution chose.
+            (crate / "src").mkdir(exist_ok=True)
+            (crate / "src" / "spec.rs").write_text(spec_text(tree, provides))
+            ok, _ = run_verify(crate, backend, timeout)
+            obs["verify_ok"] = ok
+        except ToolError:
+            raise
         except ShellError:
             obs["verify_ok"] = False
     elif kind == "composition":
@@ -794,8 +1014,11 @@ def observe_pr(tree: Path, pr: int, changes: list[dict], cfg: dict, timeout: flo
                 raise ShellError("the named plan is not a merged plan for this interface")
             for iface, fid in fills.items():
                 fill_claim = read_claim(tree, fid)
-                if not fill_claim or fill_claim.get("kind") != "fill" or fill_claim.get("provides") != iface:
-                    raise ShellError(f"P{fid} is not a merged fill of {iface}")
+                kind_ok = fill_claim and fill_claim.get("kind") in ("fill", "composition")
+                if not kind_ok or fill_claim.get("provides") != iface:
+                    raise ShellError(f"P{fid} is not a merged solution of {iface}")
+            refuse_hooks(tree / "Contrib" / f"P{pr}")
+            refuse_extra_dependencies(tree / "Contrib" / f"P{pr}")
             if backend == "verus":
                 hit = audit_verus_tree(tree / "Contrib" / f"P{pr}")
                 if hit:
@@ -808,15 +1031,29 @@ def observe_pr(tree: Path, pr: int, changes: list[dict], cfg: dict, timeout: flo
                     if fill_hit:
                         raise ShellError(f"Verus audit refused fill {fill_hit}")
             assemble(tree, work, provides, plan_pr, fills, pr, backend, requires)
-            if djinn_cmd() is None:
-                obs["verify_ok"] = False
-            else:
-                ok, _ = run_verify(work, backend, timeout)
-                obs["verify_ok"] = ok
+            ok, _ = run_verify(work, backend, timeout)
+            obs["verify_ok"] = ok
+            obs["imports"] = [plan_pr, *fills.values()]
+        except ToolError:
+            raise
         except (ShellError, ValueError):
             obs["verify_ok"] = False
         finally:
             shutil.rmtree(work, ignore_errors=True)
+    elif kind == "retire":
+        try:
+            plan_pr = int(claim.get("retires", 0))
+        except (TypeError, ValueError):
+            plan_pr = 0
+        plan_claim = read_claim(tree, plan_pr) if plan_pr else None
+        if plan_claim and plan_claim.get("kind") == "plan":
+            obs["provides"] = str(plan_claim.get("provides", ""))
+            obs["retires"] = plan_pr
+            obs["imports"] = [plan_pr]
+            obs["check_ok"] = True
+        else:
+            obs["check_ok"] = False
+            obs["retires"] = plan_pr
     return obs
 
 
@@ -838,18 +1075,62 @@ def manifests_from_tree(tree: Path, files: list[str], roots: list[str]) -> dict:
                            "verify_ok": False, "report_ignored": True})
             continue
         kind = str(claim.get("kind", ""))
+        imports = []
+        provides = str(claim.get("provides", ""))
+        retires = 0
+        if kind == "composition":
+            try:
+                imports = [int(claim.get("plan", 0)),
+                           *[int(v) for v in (claim.get("fills") or {}).values()]]
+            except (TypeError, ValueError):
+                imports = []
+            imports = [n for n in imports if n > 0]
+        if kind == "retire":
+            try:
+                retires = int(claim.get("retires", 0))
+            except (TypeError, ValueError):
+                retires = 0
+            plan_claim = read_claim(tree, retires) if retires else None
+            if plan_claim:
+                provides = str(plan_claim.get("provides", ""))
+            imports = [retires] if retires else []
         claims.append({
             "id": pr, "claim_ok": True, "kind": kind,
-            "provides": str(claim.get("provides", "")),
+            "provides": provides,
             "requires": [str(x) for x in claim.get("requires", [])],
             "iface_ok": True,
             # Merged contributions already passed the gate. Status recomputes
             # requires/provides from the claim; it does not re-run the prover.
-            "check_ok": kind == "plan",
+            "check_ok": kind in ("plan", "retire"),
             "verify_ok": kind in ("fill", "composition"),
             "report_ignored": True,
+            "imports": imports,
+            "retires": retires,
         })
     return core({"op": "djinn_manifests", "roots": roots, "base_files": files, "claims": claims})
+
+
+def link_selection(contributions: list[dict], bindings: list[dict]) -> list[list] | None:
+    """Bind each child to the fill the composition was verified with.
+
+    The default link takes the lowest-numbered witness. A later fill of the
+    same child may be the one the composition named.
+    """
+    if not bindings:
+        return None
+    root = bindings[-1]
+    by_id = {int(c["id"]): c for c in contributions}
+    comp = by_id.get(int(root["contrib"]))
+    if not comp or not comp.get("imports"):
+        return None
+    chosen = {b["iface"]: int(b["contrib"]) for b in bindings}
+    for iid in comp["imports"]:
+        child = by_id.get(int(iid))
+        # The plan provides the same interface as the composition. Keep the
+        # composition as the root's binding and take only the child solutions.
+        if child and child.get("provides") in chosen and child.get("provides") != root["iface"]:
+            chosen[child["provides"]] = int(iid)
+    return [[iface, cid] for iface, cid in chosen.items()]
 
 
 def gate_request(pr: int, main_files: list[str], roots: list[str], changes: list[dict],
