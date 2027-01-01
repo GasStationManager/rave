@@ -124,6 +124,8 @@ class GatePaths(unittest.TestCase):
 
 class ExamplePlan(unittest.TestCase):
     def test_plan_checks_against_stubs_and_stays_pending(self):
+        if not lean_djinn_ready():
+            self.skipTest("cargo-djinn or Aeneas is not installed")
         with tempfile.TemporaryDirectory() as tmp:
             hub, bot = djinn_project(Path(tmp))
             n = bot.open_pr("alice")
@@ -149,6 +151,8 @@ class ExamplePlan(unittest.TestCase):
             self.assertEqual(s.get("composition_pending"), [])
 
     def test_ill_typed_plan_is_refused(self):
+        if not lean_djinn_ready():
+            self.skipTest("cargo-djinn or Aeneas is not installed")
         with tempfile.TemporaryDirectory() as tmp:
             hub, bot = djinn_project(Path(tmp))
             n = bot.open_pr("mallory")
@@ -165,6 +169,8 @@ class ExamplePlan(unittest.TestCase):
             self.assertEqual(r["decision"], "refuse", r)
 
     def test_fill_without_verify_is_refused(self):
+        if not lean_djinn_ready():
+            self.skipTest("cargo-djinn or Aeneas is not installed")
         with tempfile.TemporaryDirectory() as tmp:
             hub, bot = djinn_project(Path(tmp))
             n = bot.open_pr("bob")
@@ -798,6 +804,32 @@ class GateManifest(unittest.TestCase):
                 djinn.prepare_crate(crate, "lean")
             self.assertFalse(outside.exists())
 
+    def test_fill_crate_keeps_only_the_solution_and_proofs(self):
+        if djinn.djinn_lib() is None:
+            self.skipTest("the djinn crate is not installed")
+        example = ROOT / "examples" / "djinn" / "double"
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp) / "tree"
+            crate = tree / "Contrib" / "P1"
+            shutil.copytree(example / "fills" / "add", crate)
+            (tree / "Iface" / "P1").mkdir(parents=True)
+            (tree / "Iface" / "P1" / "add.rs").write_text((example / "add.rs").read_text())
+            (crate / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "nightly"\n')
+            (crate / "Charon.toml").write_text("preset = \"aeneas\"\n")
+            dest = Path(tmp) / "built"
+            djinn.assemble_fill(tree, dest, 1, "Iface.P1.add", "lean")
+            self.assertFalse((dest / "rust-toolchain.toml").exists())
+            self.assertFalse((dest / "Charon.toml").exists())
+            self.assertEqual((dest / "src" / "lib.rs").read_text(),
+                             "pub mod spec;\ndjinn::solution!();\n")
+            self.assertTrue((dest / "djinn" / "solution" / "mod.rs").is_file())
+
+    def test_sandbox_does_not_read_the_home_directory(self):
+        home = Path.home().resolve()
+        reads = [p.resolve() for p in djinn._tool_reads()]
+        self.assertNotIn(home, reads)
+        self.assertNotIn((home / ".cache").resolve(), reads)
+
     def test_confined_command_cannot_write_outside_the_crate(self):
         with tempfile.TemporaryDirectory() as tmp:
             crate = Path(tmp) / "crate"
@@ -832,21 +864,21 @@ class ReviewFixes(unittest.TestCase):
             self.assertIn("Aeneas", cfg["import_roots"])
 
     def test_missing_tool_is_gate_error(self):
-        if not lean_djinn_ready():
-            self.skipTest("cargo-djinn or Aeneas is not installed")
         with tempfile.TemporaryDirectory() as tmp:
             hub, bot = project_from(ROOT / "examples" / "djinn" / "double", "double.rs", tmp)
             n = bot.open_pr("bob")
             files = tree_files(ROOT / "examples" / "djinn" / "double" / "fills" / "add", f"Contrib/P{n}")
             files[f"Contrib/P{n}/claim.toml"] = 'kind = "fill"\nprovides = "Spec.double"\nrequires = []\n'
             head = offer(hub, hub.rev("refs/heads/main"), files)
-            real = djinn.djinn_cmd
+            real_cmd, real_lib = djinn.djinn_cmd, djinn.djinn_lib
             djinn.djinn_cmd = lambda: None
+            djinn.djinn_lib = lambda: None
             try:
                 with self.assertRaises(djinn.ToolError):
                     bot.submit(n, head)
             finally:
-                djinn.djinn_cmd = real
+                djinn.djinn_cmd = real_cmd
+                djinn.djinn_lib = real_lib
             events = [e["event"] for e in bot.ledger()]
             self.assertIn("gate_error", events)
             self.assertNotIn("gate", events)
@@ -876,6 +908,29 @@ class ReviewFixes(unittest.TestCase):
             s = bot.status()
             self.assertNotIn(f"Iface.P{n}.dedup", s["open"])
             self.assertEqual(s["solved_roots"], [])
+
+    def test_another_author_cannot_retire_a_plan(self):
+        if not lean_djinn_ready():
+            self.skipTest("cargo-djinn or Aeneas is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            hub, bot = djinn_project(Path(tmp))
+            n = bot.open_pr("alice")
+            plan = bot.submit(n, offer(hub, hub.rev("refs/heads/main"), {
+                f"Iface/P{n}/dedup.rs": DEDUP,
+                f"Iface/P{n}/sum.rs": SUM,
+                f"Contrib/P{n}/claim.toml": (
+                    f'kind = "plan"\nprovides = "Spec.distinct_sum"\n'
+                    f'requires = ["Iface.P{n}.dedup", "Iface.P{n}.sum"]\n'
+                ),
+                f"Contrib/P{n}/plan.rs": PLAN,
+            }))
+            self.assertEqual(plan["decision"], "accept", plan)
+            r = bot.open_pr("mallory")
+            refused = bot.submit(r, offer(hub, hub.rev("refs/heads/main"), {
+                f"Contrib/P{r}/claim.toml": f'kind = "retire"\nretires = {n}\n',
+            }))
+            self.assertEqual(refused["decision"], "refuse", refused)
+            self.assertIn(f"Iface.P{n}.dedup", bot.status()["open"])
 
     def test_two_level_composition_solves_the_root(self):
         example = ROOT / "examples" / "djinn" / "quadruple"
@@ -939,6 +994,7 @@ class ReviewFixes(unittest.TestCase):
             self.assertTrue(linked["ok"], linked)
             bound = {b["iface"]: b["contrib"] for b in linked["bindings"]}
             self.assertEqual(bound.get("Spec.double"), double_comp)
+            self.assertEqual(bound.get("Spec.add"), fill_pr)
 
 
 if __name__ == "__main__":

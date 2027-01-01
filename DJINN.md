@@ -77,11 +77,15 @@ was verified with as `imports`. Excising one of those removes the
 composition. The link binds each child to the solution that composition
 named, not to the lowest-numbered solution of that interface.
 
-On the Lean proof backend a plan merges after a type-check. A later
-contribution with `kind = "retire"` and `retires = <plan>` withdraws that
-plan. The retired plan no longer keeps its children on the work list, and
-it still does not solve its parent. Refutations stay refused. The Verus
-plan check refuses a plan that does not meet the parent contract.
+On the Lean proof backend a plan merges after a type-check. Judging that
+plan needs the Djinn toolchain installed: a missing tool is `gate_error`,
+not a pass. A later contribution with `kind = "retire"` and
+`retires = <plan>` withdraws that plan only when the same account sent
+the plan, and only while the plan is still pending. The retired plan no
+longer keeps its children on the work list, and it still does not solve
+its parent. Anyone else cannot retire it. A maintainer can still remove a
+plan by excision. Refutations stay refused. The Verus plan check refuses
+a plan that does not meet the parent contract.
 
 Trust implication: the composition proof is about *this* combination of
 fills, not about every fill of the children's interfaces. Replacing a
@@ -109,13 +113,18 @@ binary. The only key it copies from the contribution is `namespace`, and
 only when that value is a plain identifier. A vendored `djinn`, another
 `spec` file, a `vstd` path, or a contributor `verus`, `charon`, or
 `aeneas` path is not used. `build.rs`, `.cargo/`, and any dependency other than `djinn` and `vstd`
-are refused. A new `Iface/` file is lowered with `cargo djinn translate`
-before it is accepted.
+are refused. A fill is assembled in a fresh directory: the gate writes
+`Cargo.toml`, `src/spec.rs` and `src/lib.rs`, and copies only the
+solution and the proofs. A `rust-toolchain.toml`, `Cargo.lock` or
+`Charon.toml` in the contribution is not built. A new `Iface/` file is
+lowered with `cargo djinn translate` before it is accepted. A refused
+fill or composition returns the verifier log.
 
 `cargo check` and `cargo djinn verify` run under bubblewrap: no network,
-the crate writable, the tools and the pre-fetched Cargo and Lake caches
-read-only. The gate does not edit `~/.gitconfig`. It gives the child a
-temporary home whose git config has no remote rewrites.
+the crate writable, the tool directories and the Mathlib and Djinn Lake
+caches read-only. The sandbox does not read the home directory or the
+whole of `~/.cache`. The gate does not edit `~/.gitconfig`. It gives the
+child a temporary home whose git config has no remote rewrites.
 
 If `cargo-djinn`, Verus, or bubblewrap is missing, or a check times out,
 the bot records `gate_error` and does not record a refusal. The same
@@ -284,9 +293,13 @@ The gate checks these versions by equality, not by substring:
 | Aeneas | `16f463e6` |
 | Verus | `0.2026.10.26.d17fbd0` |
 
-A project may override a pin in `[djinn]` of `rave.toml` (`djinn`,
-`lean`, `aeneas`, `verus`). The gate ledger entry records the versions
-that judged the contribution, and the sha256 of the `cargo-djinn` binary.
+A project may override the djinn, Lean and Aeneas pins in `[djinn]` of
+`rave.toml`. The Verus release is fixed, because the `vstd` pin belongs
+to it: a `[djinn] verus` value other than that release is refused. The
+Lean that is checked is the one named by the Aeneas bundle's
+`lean-toolchain`, which is the Lean Djinn's proof project runs. The gate
+ledger entry records the versions that judged the contribution, and the
+sha256 of the `cargo-djinn` binary.
 
 A Djinn project pins the proof stack it verifies with: the Aeneas bundle
 (or Verus release), the Lean in that bundle's `lean-toolchain`, and the
@@ -296,13 +309,15 @@ the project's pin moves with it, by a maintainer change.
 
 ## What was run
 
-`cd tests && python3 -m unittest discover -s .` ran 130 tests: 125
+`cd tests && python3 -m unittest discover -s .` ran 133 tests: 128
 passed, 2 skipped, and 3 failed. The 3 failures are
 `test_answered.ActionGate`, with `origin has no refs/heads/main`.
 The 2 skips are `test_deps.NoSandbox` (`bwrap` is installed) and
 `test_mathlib` (`RAVE_MATHLIB_PACKAGES` is unset). The Djinn module
-ran 33 tests, all passed, with `cargo-djinn`, Aeneas, and Verus
-installed. Those 33 include the earlier `double` examples and:
+ran 36 tests, all passed, with `cargo-djinn`, Aeneas, and Verus
+installed. With those tools hidden, the same module ran 36 tests:
+16 passed and 20 skipped, and none errored. Those 36 include the
+earlier `double` examples and:
 
 - Lean `incr-twice`: plan, a verified `&mut` fill, a fill that leaves the
   counter unchanged (refused), a one-increment plan whose composition is
@@ -326,8 +341,14 @@ installed. Those 33 include the earlier `double` examples and:
 - Linking `Spec.double` binds the fill the composition named. Excising
   that fill removes the composition and un-solves the root.
 - A missing `cargo-djinn` is recorded as `gate_error`, not as a refusal.
-- A pending plan can be retired, and its children leave the work list.
+- A pending plan can be retired by the account that sent it, and its
+  children leave the work list. Another account's retirement is refused.
 - The `aeneas` profile is applied when contributions are read back.
+- A fill crate keeps the solution and the proofs, and drops a
+  contributor `rust-toolchain.toml`.
+- The sandbox read list does not include the home directory or all of
+  `~/.cache`.
+- A missing tool is `gate_error` even when the tools are not installed.
 
 The original distinct-sum specification was not lowered on Verus: Djinn
 rejects `nodup(&t);`. Generic user types were not tried. The trait

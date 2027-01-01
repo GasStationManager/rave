@@ -189,7 +189,7 @@ def decideClaim (inp : GateInput) (obs : Observation) (newIfaces : List Iface) :
              verified := false, composition := .proved }
   | .retire =>
     if obs.retires == 0 then throw ⟨.badClaim, "a retirement names the plan it withdraws"⟩
-    if !obs.checkOk then throw ⟨.badClaim, "the named plan is not a pending plan"⟩
+    if !obs.checkOk then throw ⟨.badClaim, "only the plan's author may retire a pending plan"⟩
     return { id := inp.pr, provides := obs.provides, requires := [], imports := [obs.retires],
              verified := false, composition := .retired }
 

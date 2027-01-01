@@ -397,6 +397,23 @@ def verus_bin() -> str | None:
     return None
 
 
+def djinn_lean_bin() -> str:
+    """The Lean Djinn's proof project runs: the one named by the Aeneas bundle."""
+    backend = os.environ.get("DJINN_AENEAS_LEAN")
+    if not backend:
+        raise ToolError("DJINN_AENEAS_LEAN is not set; the gate cannot find Djinn's Lean")
+    toolchain = Path(backend) / "lean-toolchain"
+    if not toolchain.is_file():
+        raise ToolError(f"{toolchain} is missing")
+    text = toolchain.read_text().strip()
+    version = text.split(":v", 1)[1] if ":v" in text else text.lstrip("v")
+    elan = Path(os.environ.get("ELAN_HOME") or Path.home() / ".elan")
+    lean = elan / "toolchains" / f"leanprover--lean4---v{version}" / "bin" / "lean"
+    if not lean.is_file():
+        raise ToolError(f"Lean {version} from the Aeneas bundle is not installed")
+    return str(lean)
+
+
 def verus_release_ok(binary: str) -> bool:
     rc, log = run_bounded([binary, "--version"], Path(binary).resolve().parent, 30)
     text = log if isinstance(log, str) else log.decode(errors="replace")
@@ -445,12 +462,12 @@ def tool_versions(backend: str, cfg: dict | None = None) -> dict:
         verus = verus_bin()
         if verus is None:
             raise ToolError("Verus is not installed; set RAVE_VERUS or DJINN_VERUS")
+        # The vstd pin belongs to this Verus release. A project cannot name another.
         if want_verus != VERUS_RELEASE or not verus_release_ok(verus):
-            raise ToolError(f"Verus is not release {want_verus}")
+            raise ToolError(f"Verus is not release {VERUS_RELEASE}")
         found["verus"] = VERUS_RELEASE
         return found
-    lean = Path.home() / ".elan" / "toolchains" / "leanprover--lean4---v4.35.0" / "bin" / "lean"
-    lean_bin = str(lean) if lean.is_file() else (shutil.which("lean") or "lean")
+    lean_bin = djinn_lean_bin()
     lean_text = _version_line([lean_bin, "--version"])
     # `Lean (version 4.35.0, ...)`: the version token must be equal, not a prefix.
     m = re.search(r"version ([0-9][^,)]*)", lean_text)
@@ -483,19 +500,20 @@ def _tool_reads() -> list[Path]:
     add(os.environ.get("CARGO_HOME") or "/usr/local/cargo")
     add(os.environ.get("RUSTUP_HOME") or "/usr/local/rustup")
     add(Path.home() / ".cargo")
-    add(Path.home() / ".elan")
-    add(Path.home() / ".cache")
+    add(os.environ.get("ELAN_HOME") or Path.home() / ".elan")
+    # Only the caches Djinn reads. The rest of ~/.cache stays out of the sandbox.
+    add(os.environ.get("MATHLIB_CACHE_DIR") or Path.home() / ".cache" / "mathlib")
+    add(os.environ.get("DJINN_LAKE_PACKAGES") or Path.home() / ".cache" / "djinn" / "lake-packages")
     for key in ("DJINN_AENEAS", "DJINN_CHARON", "DJINN_AENEAS_LEAN", "RAVE_DJINN", "RAVE_VERUS", "DJINN_VERUS"):
         add(os.environ.get(key))
     add(shutil.which("cargo-djinn"))
     add(shutil.which("cargo"))
     add(verus_bin())
-    # The resolved binary may sit outside the directory `which` named.
+    # The directory that holds the binary, not its parent: a Verus install
+    # under the home directory must not make the home directory readable.
     for cmd in (shutil.which("cargo-djinn"), shutil.which("verus"), verus_bin()):
         if cmd and Path(cmd).exists():
             add(Path(cmd).resolve().parent)
-            # A checkout build keeps sources and the Aeneas bundle beside the binary.
-            add(Path(cmd).resolve().parent.parent)
     kept = []
     for d in found:
         if d not in kept and d != Path("/"):
@@ -602,7 +620,8 @@ def fill_solution(tree: Path, fid: int, backend: str = "lean") -> str:
     cands = []
     if backend == "verus":
         cands.append(root / "djinn" / "verus" / "solution" / "mod.rs")
-    cands.extend((root / "djinn" / "solution" / "mod.rs", root / "src" / "lib.rs",
+    # `src/lib.rs` is the gate's stub. The solution is the file Djinn reads.
+    cands.extend((root / "djinn" / "solution" / "mod.rs",
                   root / "fill.rs", root / "solution.rs"))
     for cand in cands:
         if cand.is_file():
@@ -610,16 +629,23 @@ def fill_solution(tree: Path, fid: int, backend: str = "lean") -> str:
     raise ShellError(f"fill P{fid} has no Rust solution")
 
 
-def child_solution(tree: Path, cid: int, backend: str = "lean") -> str:
+def child_solution(tree: Path, cid: int, backend: str = "lean",
+                   seen: set[int] | None = None) -> str:
     """The Rust that solves a child: a fill's solution, or a composition's assembled crate."""
+    seen = set() if seen is None else seen
+    if cid in seen:
+        raise ShellError(f"composition P{cid} names itself")
+    seen.add(cid)
     claim = read_claim(tree, cid)
     if claim and claim.get("kind") == "composition":
         plan_pr = int(claim.get("plan", 0))
         fills = {str(k): int(v) for k, v in (claim.get("fills") or {}).items()}
         requires = [str(x) for x in claim.get("requires", [])]
+        if plan_pr == cid or cid in fills.values():
+            raise ShellError(f"composition P{cid} names itself")
         work = Path(tempfile.mkdtemp(prefix="rave-djinn-child-"))
         try:
-            assemble(tree, work, str(claim.get("provides", "")), plan_pr, fills, cid, backend, requires)
+            assemble(tree, work, str(claim.get("provides", "")), plan_pr, fills, cid, backend, requires, seen)
             rel = Path("djinn") / ("verus" if backend == "verus" else "") / "solution" / "mod.rs"
             if backend == "verus":
                 rel = Path("djinn") / "verus" / "solution" / "mod.rs"
@@ -675,14 +701,51 @@ def merged_spec(tree: Path, provides: str, requires: list[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _copy_proofs(src: Path, dest: Path, backend: str) -> None:
+    if backend == "verus":
+        proofs = src / "djinn" / "verus" / "src" / "proofs.rs"
+        if proofs.is_file():
+            (dest / "djinn" / "verus" / "src").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(proofs, dest / "djinn" / "verus" / "src" / "proofs.rs")
+        helpers = src / "djinn" / "verus" / "src" / "proofs"
+        if helpers.is_dir():
+            shutil.copytree(helpers, dest / "djinn" / "verus" / "src" / "proofs", dirs_exist_ok=True)
+        return
+    proofs = src / "djinn" / "proofs"
+    if proofs.is_dir():
+        shutil.copytree(proofs, dest / "djinn" / "proofs", dirs_exist_ok=True)
+
+
+def assemble_fill(tree: Path, dest: Path, pr: int, provides: str, backend: str) -> Path:
+    """A fresh crate for one fill. Only the solution and the proofs are copied."""
+    src = fill_crate_dir(tree, pr)
+    refuse_hooks(src)
+    refuse_extra_dependencies(src)
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / "src").mkdir(exist_ok=True)
+    solution = fill_solution(tree, pr, backend)
+    (dest / "src" / "lib.rs").write_text("pub mod spec;\ndjinn::solution!();\n")
+    (dest / "src" / "spec.rs").write_text(spec_text(tree, provides))
+    ns = contributor_namespace(src, "RaveFill")
+    if backend == "verus":
+        (dest / "djinn" / "verus" / "solution").mkdir(parents=True, exist_ok=True)
+        (dest / "djinn" / "verus" / "solution" / "mod.rs").write_text(solution)
+    else:
+        (dest / "djinn" / "solution").mkdir(parents=True, exist_ok=True)
+        (dest / "djinn" / "solution" / "mod.rs").write_text(solution)
+    write_gate_manifest(dest, backend, ns)
+    _copy_proofs(src, dest, backend)
+    return dest
+
+
 def assemble(tree: Path, dest: Path, provides: str, plan_pr: int, fills: dict[str, int],
              composition_pr: int, backend: str = "lean",
-             requires: list[str] | None = None) -> Path:
+             requires: list[str] | None = None, seen: set[int] | None = None) -> Path:
     """Build a Djinn crate: child solutions, the plan, the parent spec, and
     the composition contribution's proofs."""
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "src").mkdir(exist_ok=True)
-    parts = [child_solution(tree, fid, backend) for fid in fills.values()]
+    parts = [child_solution(tree, fid, backend, seen) for fid in fills.values()]
     parts.append(plan_source(tree, plan_pr))
     if backend == "verus":
         # One solution module: Djinn and rustc see every function in one `verus!`.
@@ -701,21 +764,13 @@ def assemble(tree: Path, dest: Path, provides: str, plan_pr: int, fills: dict[st
         kids = requires if requires is not None else list(fills)
         (dest / "src" / "spec.rs").write_text(merged_spec(tree, provides, kids))
         write_gate_manifest(dest, backend, ns)
-        proofs = src / "djinn" / "verus" / "src" / "proofs.rs"
-        if proofs.is_file():
-            (dest / "djinn" / "verus" / "src").mkdir(parents=True, exist_ok=True)
-            shutil.copy2(proofs, dest / "djinn" / "verus" / "src" / "proofs.rs")
-        helpers = src / "djinn" / "verus" / "src" / "proofs"
-        if helpers.is_dir():
-            shutil.copytree(helpers, dest / "djinn" / "verus" / "src" / "proofs", dirs_exist_ok=True)
+        _copy_proofs(src, dest, backend)
         return dest
     (dest / "djinn" / "solution").mkdir(parents=True, exist_ok=True)
     (dest / "djinn" / "solution" / "mod.rs").write_text("\n\n".join(parts) + "\n")
     (dest / "src" / "spec.rs").write_text(spec_text(tree, provides))
     write_gate_manifest(dest, backend, ns)
-    proofs = src / "djinn" / "proofs"
-    if proofs.is_dir():
-        shutil.copytree(proofs, dest / "djinn" / "proofs", dirs_exist_ok=True)
+    _copy_proofs(src, dest, backend)
     return dest
 
 
@@ -819,17 +874,17 @@ def verus_modular_plan(tree: Path, provides: str, requires: list[str], plan_src:
         return False, f"plan audit refused `{hit}`"
     binary = verus_bin()
     if binary is None or not verus_release_ok(binary):
-        return False, "pinned Verus is not installed"
+        raise ToolError("pinned Verus is not installed")
     cmd = djinn_cmd()
     if cmd is None:
-        return False, "cargo-djinn is not installed"
+        raise ToolError("cargo-djinn is not installed")
     work = Path(tempfile.mkdtemp(prefix="rave-verus-plan-"))
     try:
         (work / "src").mkdir()
         (work / "djinn" / "verus" / "solution").mkdir(parents=True)
         lib = djinn_lib()
         if lib is None:
-            return False, "the djinn crate is not installed"
+            raise ToolError("the djinn crate is not installed; set RAVE_DJINN_LIB")
         (work / "Cargo.toml").write_text(
             '[package]\nname = "rave_verus_plan"\nversion = "0.1.0"\nedition = "2021"\n\n'
             f'[dependencies]\ndjinn = {{ path = "{lib}" }}\nvstd = "{VSTD_PIN}"\n\n'
@@ -919,12 +974,40 @@ def translate_interface(tree: Path, rel: str, backend: str, timeout: float) -> b
         shutil.rmtree(work, ignore_errors=True)
 
 
-def observe_pr(tree: Path, pr: int, changes: list[dict], cfg: dict, timeout: float) -> dict:
+def plan_is_pending(tree: Path, plan_pr: int, ignore_pr: int = 0) -> bool:
+    """A merged plan stays pending until a retirement on main names it."""
+    claim = read_claim(tree, plan_pr)
+    if not claim or claim.get("kind") != "plan":
+        return False
+    contrib = tree / "Contrib"
+    if not contrib.is_dir():
+        return True
+    for path in contrib.glob("P*/claim.toml"):
+        other_pr = int(path.parent.name[1:])
+        if other_pr == ignore_pr:
+            continue
+        other = read_claim(tree, other_pr)
+        if not other or other.get("kind") != "retire":
+            continue
+        try:
+            if int(other.get("retires", 0)) == plan_pr:
+                return False
+        except (TypeError, ValueError):
+            continue
+    return True
+
+
+def observe_pr(tree: Path, pr: int, changes: list[dict], cfg: dict, timeout: float,
+               author: str | None = None, author_of=None) -> dict:
     """Run the checks this pull request needs and return an observation."""
     backend = proof_backend(cfg)
-    tools = tool_versions(backend, cfg)
     paths = [c["path"] for c in changes]
     iface_files = [p for p in paths if p.startswith("Iface/") and p.endswith(".rs")]
+    contrib = any(p.startswith(f"Contrib/P{pr}/") for p in paths)
+    claim = read_claim(tree, pr) if contrib else None
+    kind = str((claim or {}).get("kind", ""))
+    # Retirement runs no tool. Everything else that the gate judges needs them.
+    tools = {} if kind == "retire" and not iface_files else tool_versions(backend, cfg)
     iface_ok = True
     for p in iface_files:
         text = (tree / p).read_text()
@@ -937,7 +1020,6 @@ def observe_pr(tree: Path, pr: int, changes: list[dict], cfg: dict, timeout: flo
         elif not translate_interface(tree, p, backend, timeout):
             iface_ok = False
 
-    contrib = any(p.startswith(f"Contrib/P{pr}/") for p in paths)
     if not contrib:
         return {
             "claim_ok": True, "kind": "interface", "provides": "", "requires": [],
@@ -945,63 +1027,63 @@ def observe_pr(tree: Path, pr: int, changes: list[dict], cfg: dict, timeout: flo
             "tools": tools,
         }
 
-    claim = read_claim(tree, pr)
     if claim is None:
         return {
             "claim_ok": False, "kind": "", "provides": "", "requires": [],
             "iface_ok": iface_ok, "check_ok": False, "verify_ok": False, "report_ignored": True,
         }
-    kind = str(claim.get("kind", ""))
     provides = str(claim.get("provides", ""))
     requires = [str(x) for x in claim.get("requires", [])]
     obs = {
         "claim_ok": True, "kind": kind, "provides": provides, "requires": requires,
         "iface_ok": iface_ok, "check_ok": False, "verify_ok": False, "report_ignored": True,
-        "tools": tools,
+        "tools": tools, "log": "",
     }
     ignore_reports(tree / "Contrib" / f"P{pr}")
 
-    backend = proof_backend(cfg)
     if kind == "plan":
         work = Path(tempfile.mkdtemp(prefix="rave-djinn-plan-"))
+        log = ""
         try:
             src = plan_source(tree, pr)
             if backend == "verus":
                 write_verus_plan_crate(tree, work, provides, requires, src)
-                ok, _ = cargo_check(work, timeout)
+                ok, log = cargo_check(work, timeout)
                 if ok:
-                    ok, _ = verus_modular_plan(tree, provides, requires, src, timeout)
+                    ok, log = verus_modular_plan(tree, provides, requires, src, timeout)
                 obs["check_ok"] = ok
             else:
                 write_plan_crate(tree, work, provides, requires, src)
-                ok, _ = cargo_check(work, timeout)
+                ok, log = cargo_check(work, timeout)
                 obs["check_ok"] = ok
         except ToolError:
             raise
-        except ShellError:
+        except ShellError as e:
             obs["check_ok"] = False
+            log = str(e)
         finally:
             shutil.rmtree(work, ignore_errors=True)
+        obs["log"] = log
         # Optional: Charon/Aeneas on the stubbed plan, when the tools are there.
         obs["translated"] = try_translate(work if work.exists() else tree)
     elif kind == "fill":
+        work = Path(tempfile.mkdtemp(prefix="rave-djinn-fill-"))
         try:
-            crate = fill_crate_dir(tree, pr)
-            refuse_hooks(crate)
             if backend == "verus":
                 hit = audit_verus_tree(tree / "Contrib" / f"P{pr}")
                 if hit:
                     raise ShellError(f"Verus audit refused {hit}")
-            # The specification the prover sees is the interface, not a file
-            # the contribution chose.
-            (crate / "src").mkdir(exist_ok=True)
-            (crate / "src" / "spec.rs").write_text(spec_text(tree, provides))
-            ok, _ = run_verify(crate, backend, timeout)
+            assemble_fill(tree, work, pr, provides, backend)
+            ok, log = run_verify(work, backend, timeout)
             obs["verify_ok"] = ok
+            obs["log"] = log
         except ToolError:
             raise
-        except ShellError:
+        except ShellError as e:
             obs["verify_ok"] = False
+            obs["log"] = str(e)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
     elif kind == "composition":
         work = Path(tempfile.mkdtemp(prefix="rave-djinn-comp-"))
         try:
@@ -1009,6 +1091,8 @@ def observe_pr(tree: Path, pr: int, changes: list[dict], cfg: dict, timeout: flo
             fills = {str(k): int(v) for k, v in (claim.get("fills") or {}).items()}
             if plan_pr < 1 or set(fills) != set(requires):
                 raise ShellError("a composition names the plan and one fill per child")
+            if plan_pr == pr or pr in fills.values():
+                raise ShellError("a composition cannot name its own pull request")
             plan_claim = read_claim(tree, plan_pr)
             if not plan_claim or plan_claim.get("kind") != "plan" or plan_claim.get("provides") != provides:
                 raise ShellError("the named plan is not a merged plan for this interface")
@@ -1031,13 +1115,15 @@ def observe_pr(tree: Path, pr: int, changes: list[dict], cfg: dict, timeout: flo
                     if fill_hit:
                         raise ShellError(f"Verus audit refused fill {fill_hit}")
             assemble(tree, work, provides, plan_pr, fills, pr, backend, requires)
-            ok, _ = run_verify(work, backend, timeout)
+            ok, log = run_verify(work, backend, timeout)
             obs["verify_ok"] = ok
+            obs["log"] = log
             obs["imports"] = [plan_pr, *fills.values()]
         except ToolError:
             raise
-        except (ShellError, ValueError):
+        except (ShellError, ValueError) as e:
             obs["verify_ok"] = False
+            obs["log"] = str(e)
         finally:
             shutil.rmtree(work, ignore_errors=True)
     elif kind == "retire":
@@ -1046,7 +1132,9 @@ def observe_pr(tree: Path, pr: int, changes: list[dict], cfg: dict, timeout: flo
         except (TypeError, ValueError):
             plan_pr = 0
         plan_claim = read_claim(tree, plan_pr) if plan_pr else None
-        if plan_claim and plan_claim.get("kind") == "plan":
+        plan_author = author_of(plan_pr) if author_of and plan_pr else None
+        own = bool(author) and plan_author == author
+        if plan_claim and plan_is_pending(tree, plan_pr, pr) and own:
             obs["provides"] = str(plan_claim.get("provides", ""))
             obs["retires"] = plan_pr
             obs["imports"] = [plan_pr]
@@ -1054,6 +1142,8 @@ def observe_pr(tree: Path, pr: int, changes: list[dict], cfg: dict, timeout: flo
         else:
             obs["check_ok"] = False
             obs["retires"] = plan_pr
+            if plan_claim:
+                obs["provides"] = str(plan_claim.get("provides", ""))
     return obs
 
 
@@ -1106,6 +1196,7 @@ def manifests_from_tree(tree: Path, files: list[str], roots: list[str]) -> dict:
             "report_ignored": True,
             "imports": imports,
             "retires": retires,
+            "log": "",
         })
     return core({"op": "djinn_manifests", "roots": roots, "base_files": files, "claims": claims})
 
@@ -1124,12 +1215,22 @@ def link_selection(contributions: list[dict], bindings: list[dict]) -> list[list
     if not comp or not comp.get("imports"):
         return None
     chosen = {b["iface"]: int(b["contrib"]) for b in bindings}
-    for iid in comp["imports"]:
-        child = by_id.get(int(iid))
-        # The plan provides the same interface as the composition. Keep the
-        # composition as the root's binding and take only the child solutions.
-        if child and child.get("provides") in chosen and child.get("provides") != root["iface"]:
-            chosen[child["provides"]] = int(iid)
+    seen: set[int] = set()
+
+    def take(node: dict | None) -> None:
+        if not node or int(node["id"]) in seen:
+            return
+        seen.add(int(node["id"]))
+        for iid in node.get("imports") or []:
+            child = by_id.get(int(iid))
+            # The plan provides the same interface as the composition. Keep the
+            # composition as that interface's binding and take the child solutions.
+            if child and child.get("provides") and child.get("provides") != node.get("provides"):
+                chosen[child["provides"]] = int(iid)
+            if child and child.get("imports"):
+                take(child)
+
+    take(comp)
     return [[iface, cid] for iface, cid in chosen.items()]
 
 

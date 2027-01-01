@@ -426,16 +426,17 @@ class Bot:
         request = djinn.gate_request(pr, self.hub.files(main), cfg.get("roots", []),
                                      changes, tree is not None)
         reply = core(request)
-        cand, build, obs = None, None, None
+        cand, build, obs, log = None, None, None, ""
         try:
             if reply["decision"] == "need_build":
                 cand = shell.fresh_dir(self.work)
                 self.hub.export(tree, cand)
                 t0 = time.monotonic()
                 try:
-                    obs = djinn.observe_pr(cand, pr, changes, cfg, self.build_timeout)
+                    obs = djinn.observe_pr(cand, pr, changes, cfg, self.build_timeout,
+                                           author=self.author_of(pr), author_of=self.author_of)
                     ok = True
-                    log = ""
+                    log = str((obs or {}).get("log") or "")
                 except djinn.ToolError as e:
                     # The gate could not observe. Do not record a refusal:
                     # the same commit is judged again once the tools work.
@@ -444,7 +445,12 @@ class Bot:
                 except ShellError as e:
                     obs, ok, log = None, False, str(e)
                 build = {"ok": ok, "seconds": round(time.monotonic() - t0, 2),
-                         "log_tail": "" if ok else log[-2000:]}
+                         "log_tail": log[-2000:]}
+                if log:
+                    build["errors"] = shell.first_errors(log) or [log[-2000:]]
+                    kept = self.state / "logs" / f"P{pr}.log"
+                    kept.parent.mkdir(parents=True, exist_ok=True)
+                    kept.write_text(log)
                 request = djinn.gate_request(pr, self.hub.files(main), cfg.get("roots", []),
                                              changes, True, built=ok, observation=obs)
                 reply = core(request)
@@ -455,6 +461,8 @@ class Bot:
             result = {"pr": pr, "head": head, "base": main, **reply, "build": build}
             if tools:
                 result["tools"] = tools
+            if build and log and reply["decision"] != "accept":
+                result["build"] = {**build, "log_file": str(self.state / "logs" / f"P{pr}.log")}
             if reply["decision"] != "accept" or dry_run:
                 return result
             held = self._hold_if_needed(pr, head, main, result, past_holds, was_held)
@@ -465,8 +473,9 @@ class Bot:
             if not self.hub.cas(self.main, commit, main):
                 self.record("raced", pr=pr, base=main)
                 return {"pr": pr, "head": head, "decision": "raced"}
+            rule = self.hub.config(main).get("merge") or {}
             self.record("merged", pr=pr, commit=commit, base=main, head=head,
-                        **({"past_holds": True} if past_holds else {}))
+                        **({"past_holds": True} if rule and past_holds else {}))
             return {**result, "commit": commit}
         finally:
             if cand:
