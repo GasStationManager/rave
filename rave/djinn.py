@@ -497,9 +497,12 @@ def _tool_reads() -> list[Path]:
             found.append(p.resolve() if p.is_dir() else p.resolve().parent)
 
     add(djinn_lib())
-    add(os.environ.get("CARGO_HOME") or "/usr/local/cargo")
     add(os.environ.get("RUSTUP_HOME") or "/usr/local/rustup")
-    add(Path.home() / ".cargo")
+    # Not the Cargo home itself: that directory can hold credentials.toml.
+    for cargo_home in (os.environ.get("CARGO_HOME") or "/usr/local/cargo", Path.home() / ".cargo"):
+        home = Path(cargo_home)
+        for name in ("registry", "git", "bin"):
+            add(home / name)
     add(os.environ.get("ELAN_HOME") or Path.home() / ".elan")
     # Only the caches Djinn reads. The rest of ~/.cache stays out of the sandbox.
     add(os.environ.get("MATHLIB_CACHE_DIR") or Path.home() / ".cache" / "mathlib")

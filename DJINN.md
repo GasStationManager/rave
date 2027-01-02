@@ -72,6 +72,12 @@ proved contribution can solve the parent.
 and `double` calls `add`. The parent composition names the `double`
 composition.
 
+A fill's solution is one file: `djinn/solution/mod.rs`, or
+`djinn/verus/solution/mod.rs` on Verus. The gate concatenates those
+files. Two children that each embed the same grandchild therefore define
+that function twice, and the assembled crate does not verify. Each child
+solution must name only the functions that child adds.
+
 The composition's manifest records the plan and the child solutions it
 was verified with as `imports`. Excising one of those removes the
 composition. The link binds each child to the solution that composition
@@ -122,9 +128,10 @@ fill or composition returns the verifier log.
 
 `cargo check` and `cargo djinn verify` run under bubblewrap: no network,
 the crate writable, the tool directories and the Mathlib and Djinn Lake
-caches read-only. The sandbox does not read the home directory or the
-whole of `~/.cache`. The gate does not edit `~/.gitconfig`. It gives the
-child a temporary home whose git config has no remote rewrites.
+caches read-only. The sandbox reads a Cargo home's `registry`, `git` and
+`bin`, not the Cargo home itself, and it does not read the home directory
+or the whole of `~/.cache`. The gate does not edit `~/.gitconfig`. It
+gives the child a temporary home whose git config has no remote rewrites.
 
 If `cargo-djinn`, Verus, or bubblewrap is missing, or a check times out,
 the bot records `gate_error` and does not record a refusal. The same
@@ -309,8 +316,8 @@ the project's pin moves with it, by a maintainer change.
 
 ## What was run
 
-`cd tests && python3 -m unittest discover -s .` ran 133 tests: 128
-passed, 2 skipped, and 3 failed. The 3 failures are
+After the third-review fixes, `cd tests && python3 -m unittest discover -s .`
+ran 133 tests: 128 passed, 2 skipped, and 3 failed. The 3 failures are
 `test_answered.ActionGate`, with `origin has no refs/heads/main`.
 The 2 skips are `test_deps.NoSandbox` (`bwrap` is installed) and
 `test_mathlib` (`RAVE_MATHLIB_PACKAGES` is unset). The Djinn module
@@ -346,8 +353,10 @@ earlier `double` examples and:
 - The `aeneas` profile is applied when contributions are read back.
 - A fill crate keeps the solution and the proofs, and drops a
   contributor `rust-toolchain.toml`.
-- The sandbox read list does not include the home directory or all of
-  `~/.cache`.
+- The sandbox read list does not include the home directory, all of
+  `~/.cache`, or `~/.cargo` itself.
+- A refused fill returns the verifier log. An accepted composition
+  leaves `log_tail` empty and sets no `errors`.
 - A missing tool is `gate_error` even when the tools are not installed.
 
 The original distinct-sum specification was not lowered on Verus: Djinn

@@ -444,16 +444,19 @@ class Bot:
                     raise
                 except ShellError as e:
                     obs, ok, log = None, False, str(e)
+                # The verifier's log is kept only if the core refuses. A verify
+                # that exits 0 can still be refused, so the decision is the test.
                 build = {"ok": ok, "seconds": round(time.monotonic() - t0, 2),
-                         "log_tail": log[-2000:]}
-                if log:
+                         "log_tail": ""}
+                request = djinn.gate_request(pr, self.hub.files(main), cfg.get("roots", []),
+                                             changes, True, built=ok, observation=obs)
+                reply = core(request)
+                if reply["decision"] != "accept" and log:
+                    build["log_tail"] = log[-2000:]
                     build["errors"] = shell.first_errors(log) or [log[-2000:]]
                     kept = self.state / "logs" / f"P{pr}.log"
                     kept.parent.mkdir(parents=True, exist_ok=True)
                     kept.write_text(log)
-                request = djinn.gate_request(pr, self.hub.files(main), cfg.get("roots", []),
-                                             changes, True, built=ok, observation=obs)
-                reply = core(request)
             tools = (obs or {}).get("tools") if obs else None
             self.record("gate", pr=pr, author=self.author_of(pr), head=head, base=main,
                         changes=changes, decision=reply, build=build, dry_run=dry_run,

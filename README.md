@@ -26,10 +26,10 @@ workflow refused). What it has not had yet: a project that depends on Mathlib ru
 through the hosted workflow (that was done by hand); proofs of the core's
 statements, which are checked on generated inputs
 (`RaveCore/Statements.lean`). Lean is the default backend. A first Djinn
-backend for Rust components is in [DJINN.md](DJINN.md): fills are
-re-verified, a Verus plan is checked against its children's contracts,
-and a plan's composition proof is deferred. Who is trusted for
-what is in [DESIGN.md §2](DESIGN.md#2-setting-and-trust).
+backend for Rust components is in [DJINN.md](DJINN.md). It is
+experimental: fills are re-verified, a Verus plan is checked against its
+children's contracts, and a plan's composition proof is deferred. Who is
+trusted for what is in [DESIGN.md §2](DESIGN.md#2-setting-and-trust).
 
 The idea in four lines:
 

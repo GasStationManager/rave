@@ -182,6 +182,8 @@ class ExamplePlan(unittest.TestCase):
             }
             r = bot.submit(n, offer(hub, hub.rev("refs/heads/main"), files))
             self.assertEqual(r["decision"], "refuse", r)
+            self.assertTrue(r["build"]["log_tail"], r)
+            self.assertTrue(r["build"].get("errors"), r)
 
 
 def tree_files(root: Path, prefix: str) -> dict[str, str]:
@@ -257,6 +259,8 @@ class DoubleEndToEnd(unittest.TestCase):
             )
             comp = bot.submit(comp_pr, offer(hub, hub.rev("refs/heads/main"), comp_files))
             self.assertEqual(comp["decision"], "accept", comp)
+            self.assertEqual(comp["build"]["log_tail"], "")
+            self.assertNotIn("errors", comp["build"])
             s = bot.status()
             self.assertEqual(s["solved_roots"], ["Spec.double"])
             self.assertEqual(s.get("composition_pending"), [])
@@ -829,6 +833,7 @@ class GateManifest(unittest.TestCase):
         reads = [p.resolve() for p in djinn._tool_reads()]
         self.assertNotIn(home, reads)
         self.assertNotIn((home / ".cache").resolve(), reads)
+        self.assertNotIn((home / ".cargo").resolve(), reads)
 
     def test_confined_command_cannot_write_outside_the_crate(self):
         with tempfile.TemporaryDirectory() as tmp:
