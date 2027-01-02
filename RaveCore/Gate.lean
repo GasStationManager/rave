@@ -180,7 +180,7 @@ inductive Code where
   | buildFailed | buildTampered | strongRejected | probeMissing | probeAmbiguous | notModule | kernelReplay | declaration
   | namespace_ | extension
   | axioms | importNotAllowed | ifaceShape | termShape | unknownInterface | requiresBottom
-  | setRefutation
+  | setRefutation | badClaim | untrustedReport
   deriving Repr, BEq, DecidableEq
 
 def Code.toString : Code → String
@@ -195,6 +195,7 @@ def Code.toString : Code → String
   | .importNotAllowed => "import_not_allowed" | .ifaceShape => "iface_shape"
   | .termShape => "term_shape" | .unknownInterface => "unknown_interface"
   | .requiresBottom => "requires_bottom" | .setRefutation => "set_refutation"
+  | .badClaim => "bad_claim" | .untrustedReport => "untrusted_report"
 
 inductive Kind where
   | interface | contribution | library

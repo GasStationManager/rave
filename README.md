@@ -25,8 +25,11 @@ accepted and merged, one that also changed the specification and the
 workflow refused). What it has not had yet: a project that depends on Mathlib run
 through the hosted workflow (that was done by hand); proofs of the core's
 statements, which are checked on generated inputs
-(`RaveCore/Statements.lean`). Lean is the only backend. Who is trusted for
-what is in [DESIGN.md §2](DESIGN.md#2-setting-and-trust).
+(`RaveCore/Statements.lean`). Lean is the default backend. A first Djinn
+backend for Rust components is in [DJINN.md](DJINN.md). It is
+experimental: fills are re-verified, a Verus plan is checked against its
+children's contracts, and a plan's composition proof is deferred. Who is
+trusted for what is in [DESIGN.md §2](DESIGN.md#2-setting-and-trust).
 
 The idea in four lines:
 
@@ -60,6 +63,8 @@ whose plan mode is the same idea in hole form.
 | `verify/` | an exploration: a model of the protocol around the core (events, jobs, the move of `main`) in Veil, its safety proved and its liveness model-checked. A package of its own; nothing here depends on it ([verify/README.md](verify/README.md)) |
 | `experiments/codegen/` | an earlier experiment on generating code apart from the build, replaced by `rave-gen` |
 | `experiments/mathlib/` | a project that depends on Mathlib: its roots judged and given programs, by hand (`run.py`) and through the bot (`tests/test_mathlib.py`) |
+| `examples/djinn/distinct-sum/` | a Djinn root, and the plan that reduces it to dedup and sum ([DJINN.md](DJINN.md)) |
+| `examples/djinn/double/` | a Djinn root, a plan, a verified fill of `add`, and the composition proofs |
 
 ## Running it
 

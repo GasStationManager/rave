@@ -36,6 +36,8 @@ def show_status(s: dict) -> str:
             for i in s["refuted"]))
     if s["dead"]:
         lines.append("dead plans: " + ", ".join(f"P{d}" for d in s["dead"]))
+    if s.get("composition_pending"):
+        lines.append("composition pending: " + ", ".join(f"P{d}" for d in s["composition_pending"]))
     if s["broken"]["modules"]:
         lines.append("broken (does not build, not counted): " + ", ".join(f"P{n}" for n in s["broken"]["removed"]))
         lines += [f"  {m}" for m in s["broken"]["modules"]]

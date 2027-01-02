@@ -1,0 +1,14 @@
+backend = "djinn"
+# Lean over Aeneas (Djinn's default). Set proof_backend = "verus" for the
+# Verus backend; that path trusts Verus and its SMT solver, not Lean's kernel.
+proof_backend = "lean"
+roots = ["Spec.distinct_sum"]
+
+[gate]
+# Plans on this backend merge after cargo check against stubs. The proof
+# that the children compose is a later composition contribution.
+defer_composition = true
+
+[djinn]
+# Pinning: this project's fills are verified with the Djinn/Aeneas stack
+# named in DJINN.md. Rave's own Lean toolchain stays v4.36.0.

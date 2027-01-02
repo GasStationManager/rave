@@ -1,0 +1,3 @@
+backend = "djinn"
+proof_backend = "verus"
+roots = ["Spec.incr_all"]
